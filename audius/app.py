@@ -5,6 +5,7 @@ import logging
 import mimetypes
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -183,6 +184,7 @@ class App(Adw.Application):
         self._levels_dirty = False
         self._meter_inflight = False
         self._meter_source = None
+        self._finding_nodes = False
         self._poll_id = None
         self._rate = None
         self._queue = []
@@ -190,7 +192,7 @@ class App(Adw.Application):
             self.meters = meters.DemoMeters(self._on_levels)
         else:
             self.meters = meters.Meters(self._on_levels)
-            self.meters.discover = lambda: pipewire.find_nodes(self.dev.card_index) if self.dev else None
+            self.meters.discover = self.find_nodes_async
             self.meters.on_channels = lambda chs: self.push({"meters": {"channels": chs, "enabled": True}})
 
     # ------------------------------------------------------------------ lifecycle
@@ -337,17 +339,46 @@ class App(Adw.Application):
                 return False
         return True
 
+    def find_nodes_async(self, callback):
+        """Look up the Babyface's PipeWire nodes off the UI thread, then call
+        callback(nodes) on it. pw-dump takes tens of milliseconds on a busy desktop
+        (up to its 3 s timeout if PipeWire is stuck): long enough to freeze the window
+        every time it comes back from another workspace."""
+        if not self.dev:
+            callback(None)
+            return
+        card = self.dev.card_index
+
+        def work():
+            nodes = pipewire.find_nodes(card)
+            GLib.idle_add(lambda: callback(nodes) and False)
+
+        threading.Thread(target=work, name="audius-pw-dump", daemon=True).start()
+
     def update_meters(self):
         want = self.meters_wanted()
         if want and not self.meters.running:
-            nodes = {} if self.args.demo else pipewire.find_nodes(self.dev.card_index)
-            self.meters.start(nodes)
-            self.push({"meters": {"channels": self.meters.channels, "enabled": True}})
-            if self._meter_source is None:
-                self._meter_source = GLib.timeout_add(33, self._flush_levels)
+            if self.args.demo:
+                self._start_meters({})
+            elif not self._finding_nodes:
+                self._finding_nodes = True
+                self.find_nodes_async(self._on_nodes_found)
         elif not want and self.meters.running:
             self.meters.stop()
             self.push({"meters": {"channels": [], "enabled": False}})
+
+    def _on_nodes_found(self, nodes):
+        self._finding_nodes = False
+        # The window may have been hidden, or the Babyface unplugged, while pw-dump ran:
+        # never open the capture stream (and light the microphone indicator) then.
+        if self.meters_wanted() and not self.meters.running:
+            self._start_meters(nodes or {})
+
+    def _start_meters(self, nodes):
+        self.meters.start(nodes)
+        self.push({"meters": {"channels": self.meters.channels, "enabled": True}})
+        if self._meter_source is None:
+            self._meter_source = GLib.timeout_add(33, self._flush_levels)
 
     def _on_levels(self, levels):
         self._levels.update(levels)
