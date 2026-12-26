@@ -32,7 +32,8 @@ class Meters:
         self._nodes = None
         self._retries = 0
         self.channels = []
-        self.discover = None            # callable returning fresh nodes (profiles can change)
+        self.discover = None            # discover(callback): fresh nodes, later (profiles can change)
+        self._generation = 0            # bumped by stop(), so a late discovery can't restart the meters
         self.on_channels = None         # callback(list) when the metered channels change
 
     @property
@@ -83,6 +84,7 @@ class Meters:
             self._restart_id = GLib.timeout_add_seconds(3, self._restart)
 
     def stop(self):
+        self._generation += 1
         if self._restart_id:
             GLib.source_remove(self._restart_id)
             self._restart_id = None
@@ -119,14 +121,18 @@ class Meters:
     def _restart(self):
         self._restart_id = None
         if self._nodes is not None:
-            nodes = self.discover() if self.discover else self._nodes
-            if nodes and any(nodes.values()):
-                self.start(nodes)
+            generation = self._generation
+            if self.discover:
+                self.discover(lambda nodes: self._restart_with(nodes, generation))
             else:
-                self.start(self._nodes)
-            if self.on_channels:
-                self.on_channels(self.channels)
+                self._restart_with(self._nodes, generation)
         return False
+
+    def _restart_with(self, nodes, generation):
+        if generation != self._generation or self._nodes is None:
+            return      # stopped (window hidden, device gone) while discovering
+        self.start(nodes if nodes and any(nodes.values()) else self._nodes)
+        self.on_channels and self.on_channels(self.channels)
 
 
 def _finite(v):
