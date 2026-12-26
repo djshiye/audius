@@ -66,8 +66,12 @@ class Conversions(unittest.TestCase):
         self.assertEqual(vals, sorted(vals))
         down = bf.Ramp(32768, 0, 0.0, 0.5)
         self.assertEqual(down.value_at(0.5), 0)
+        flat = bf.Ramp(0, 0, 0.0, 1.0)
+        self.assertEqual(flat.value_at(0.5), 0)
         lin = bf.Ramp(10, 40, 0.0, 1.0, linear=True)
         self.assertEqual(lin.value_at(0.5), 25)
+        self.assertEqual(bf.db_to_raw(math.nan), 0)
+        self.assertEqual(bf.db_to_raw(math.inf), bf.MAX_RAW)
 
     def test_balance_roundtrip(self):
         for level in (1, 1000, 32768, 65536):
@@ -617,6 +621,89 @@ class ListeningPresets(unittest.TestCase):
     def test_unknown_preset(self):
         with self.assertRaises(KeyError):
             self.m.set_preset("nope")
+
+    def test_speakers_mic_remembers_level_when_off_or_muted(self):
+        self.m.set_send("in:AN1", "AN1", db=-12)
+        self.m.set_output_on("AN1", False)
+        self.m.set_preset("speakers_mic")
+        self.assertEqual(self.mic(self.sp), [bf.even(bf.db_to_raw(-12))] * 2)
+        # muted mic level is also remembered rather than lost
+        self.m.set_send("in:AN1", "AN1", db=-9)
+        self.m.set_send_mute("in:AN1", "AN1", True)
+        self.m.set_preset("speakers_mic")
+        self.assertEqual(self.mic(self.sp), [bf.even(bf.db_to_raw(-9))] * 2)
+
+    def test_preset_handles_stereo_linked_mic(self):
+        self.m.set_link("in:AN1", True)
+        self.m.set_preset("phones_mic")
+        self.m.set_send("in:AN1", "PH3", db=-6, pan=1.0)     # hard right: Mic-AN1-PH3 is 0, Mic-AN2-PH4 is audible
+        self.assertEqual(self.m.preset(), "phones_mic")
+
+
+class AuditRegressions(unittest.TestCase):
+    def setUp(self):
+        self.m, self.dev, self.cfg, self.clock, self.patches, self.toasts = make_mixer()
+
+    def test_dim_survives_switching_between_single_outputs(self):
+        speakers = bf.send_ctl("pb:AN1", "AN1")
+        phones = bf.send_ctl("pb:AN1", "PH3")
+        self.m.set_preset("phones_mic")
+        self.m.set_dim_all(True)
+        self.assertTrue(self.m.dimmed("PH3"))
+        # switching from dimmed headphones to speakers must keep DIM active
+        self.m.set_preset("speakers")
+        self.assertFalse(self.m.dimmed("PH3"))
+        self.assertTrue(self.m.dimmed("AN1"))
+        self.assertEqual(self.dev.values[speakers], bf.even(round(bf.MAX_RAW * 0.1)))
+        # undoing back to headphones must also keep headphones dimmed
+        self.m.undo()
+        self.assertTrue(self.m.dimmed("PH3"))
+        self.assertFalse(self.m.dimmed("AN1"))
+        self.assertEqual(self.dev.values[phones], bf.even(round(bf.MAX_RAW * 0.1)))
+
+    def test_discrete_actions_commit_undo_immediately(self):
+        self.m.set_send_mute("in:AN1", "PH3", True)
+        self.assertTrue(self.m.undo_view()["can_undo"])
+        self.assertEqual(self.patches[-1]["undo"]["can_undo"], True)
+        self.assertEqual(self.patches[-1]["undo"]["undo_label"], "Mute Mic 1")
+        self.m.undo()
+        self.assertTrue(self.m.undo_view()["can_redo"])
+        # a new discrete action immediately clears redo
+        self.m.set_switch(bf.pad_ctl("AN1"), True, label="PAD")
+        self.assertTrue(self.m.undo_view()["can_undo"])
+        self.assertFalse(self.m.undo_view()["can_redo"])
+        self.assertEqual(self.patches[-1]["undo"]["undo_label"], "PAD")
+        # standalone set_listen also commits immediately
+        self.m.set_listen("speakers")
+        self.assertEqual(self.patches[-1]["undo"]["undo_label"], "Listen on")
+
+    def test_volume_to_silence_stays_known_during_session(self):
+        self.m.set_volume("PH3", None)
+        self.assertTrue(self.m.volume_written("PH3"))
+        self.assertTrue(self.m.volume_known("PH3"))
+        self.assertIsNone(self.m.volume_db("PH3"))
+        self.assertFalse(self.m.audible("PH3"))
+        # after a restart, raw 0 is treated as unknown again
+        m2 = mx.Mixer(self.dev, self.cfg, clock=self.clock, boot="boot-1")
+        self.assertFalse(m2.volume_written("PH3"))
+        self.assertFalse(m2.volume_known("PH3"))
+
+    def test_external_volume_change_invalidates_confirmation(self):
+        self.m.set_volume("PH3", -20)
+        self.assertTrue(self.m.volume_fresh("PH3"))
+        self.dev.values["Main-Out PH3"] = 4000
+        self.m.on_device_change({"Main-Out PH3": 4000})
+        self.assertFalse(self.m.volume_fresh("PH3"))
+        self.assertFalse(self.m.volume_known("PH3"))
+
+    def test_pref_validation_and_writer_sequence_busy(self):
+        self.m.set_pref("speaker_start_db", 12)
+        self.assertEqual(self.cfg["prefs"]["speaker_start_db"], 0.0)
+        with self.assertRaises(ValueError):
+            self.m.set_pref("dim_db", float("nan"))
+        w = bf.Writer(lambda: None, {}, {}, lambda: None)
+        w.sequence([("Main-Out PH3", 2)])
+        self.assertTrue(w.busy("Main-Out PH3"))
 
 
 if __name__ == "__main__":
