@@ -167,17 +167,32 @@ function set(entry, db, g) {
 
 function wire(entry, table, rowCount, colCount) {
   const el = entry.el;
-  let clickTimer = 0;
-  const toggle = () => {
+  let clickTimer = 0, last = null;       // last: a mouse toggle that may still be half a double-click
+  const settle = () => {
+    if (!last) return;
+    clearTimeout(last.timer);
+    last = null;
+    send("end_gesture");
+  };
+  const toggle = (mouse) => {
+    settle();
     const db = dbOf(entry);
     const g = newGesture();
     if (db === null) set(entry, remembered[entry.ctl] ?? 0, g);
     else { remembered[entry.ctl] = db; set(entry, null, g); }
-    send("end_gesture");
+    if (mouse) last = { db, g, timer: setTimeout(settle, 600) };
+    else send("end_gesture");
+  };
+  // A slow double-click: put the first click's change back, in the same step so Undo stays clean.
+  const takeBack = () => {
+    if (!last) return;
+    set(entry, last.db, last.g);
+    settle();
   };
   const openEdit = () => {
     clearTimeout(clickTimer);
     clickTimer = 0;
+    takeBack();
     inlineEdit(el, {
       value: dbOf(entry) === null ? "0" : dbOf(entry).toFixed(1), width: 76,
       onCommit: (t) => {
@@ -189,11 +204,11 @@ function wire(entry, table, rowCount, colCount) {
     });
   };
   el.addEventListener("click", (e) => {
-    if (e.detail === 0) { toggle(); return; }      // keyboard activation: instant
-    if (e.detail > 1) { clearTimeout(clickTimer); clickTimer = 0; return; }
+    if (e.detail === 0) { toggle(false); return; }      // keyboard activation: instant
+    if (e.detail > 1) { clearTimeout(clickTimer); clickTimer = 0; takeBack(); return; }
     clearTimeout(clickTimer);
-    // Wait briefly so double-click to type never connects a silent cell at 0 dB first.
-    clickTimer = setTimeout(() => { clickTimer = 0; toggle(); }, 180);
+    // Wait briefly so double-click to type doesn't connect a silent cell at 0 dB first.
+    clickTimer = setTimeout(() => { clickTimer = 0; toggle(true); }, 180);
   });
   el.addEventListener("dblclick", (e) => {
     e.preventDefault();

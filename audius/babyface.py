@@ -239,7 +239,6 @@ class Writer(threading.Thread):
                             del self._ramps[name]
                     self._busy = frozenset(n for n, _ in batch)
                     ramping = bool(self._ramps)
-                written = {}
                 for name, value in batch:
                     # No de-duplication here: the driver already skips unchanged values,
                     # and our idea of "unchanged" may be stale after an external edit.
@@ -247,14 +246,14 @@ class Writer(threading.Thread):
                         value = even(value)
                     try:
                         ctl.write(self._controls[name], value)
-                        written[name] = value
+                        with self._cv:
+                            self._last[name] = value    # at once: a new fade starts from it
                     except alsa.DeviceGone as e:
                         self._on_gone(e)
                         return
                     except (alsa.AlsaError, ValueError, KeyError) as e:
                         log.warning("write %s=%s failed: %s", name, value, e)
                 with self._cv:
-                    self._last.update(written)
                     self._busy = frozenset()
                     if ramping and not (self._pending or self._sequence):
                         self._cv.wait(self.STEP)

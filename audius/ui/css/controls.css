@@ -288,7 +288,7 @@
 .menu-item:hover .meta { color: color-mix(in oklab, var(--on-accent) 75%, transparent); }
 .menu-item.danger { color: var(--clip); }
 .menu-item.danger svg { color: var(--clip); }
-.menu-item.danger:hover, .menu-item.danger:focus-visible { background: var(--clip); color: #ffffff; }
+.menu-item.danger:hover, .menu-item.danger:focus-visible { background: #d70015; color: #ffffff; }   /* 5.4:1 */
 .menu-item.danger:hover svg, .menu-item.danger:focus-visible svg { color: #ffffff; }
 .menu-sep { height: 1px; background: var(--hairline); margin: 5px 8px; }
 .menu-label { font-size: 11px; font-weight: 600; color: var(--text-3); padding: 8px 10px 4px; }

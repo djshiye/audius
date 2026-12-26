@@ -16,7 +16,7 @@ except (ImportError, ValueError):       # no GTK 4 / libadwaita / WebKitGTK
 def fake_meters():
     m = meters.Meters.__new__(meters.Meters)
     m.on_levels = lambda levels: None
-    m._pipelines, m._restart_id, m._generation = [], None, 0
+    m._pipelines, m._restart_id, m._generation, m._retries = [], None, 0, 0
     m._nodes = {"source": {"name": "old"}}
     m.channels = []
     m.on_channels = None
@@ -43,6 +43,16 @@ class MeterRestartTest(unittest.TestCase):
         self.m.stop()                                 # window hidden while pw-dump runs
         self.pending.pop()({"source": {"name": "new"}})
         self.assertEqual(self.m.started, [])
+
+    def test_found_nothing_yet_is_retried_until_stopped(self):
+        self.m._nodes = {}                            # PipeWire hadn't created the nodes yet
+        self.m._restart()
+        self.pending.pop()({"source": {"name": "late"}})
+        self.assertEqual(self.m.started, [{"source": {"name": "late"}}])
+        self.m._restart()
+        self.m.stop()
+        self.pending.pop()({"source": {"name": "late"}})
+        self.assertEqual(len(self.m.started), 1)
 
     def test_failed_discovery_falls_back_to_known_nodes(self):
         self.m._restart()
@@ -73,6 +83,15 @@ class AppDiscoveryTest(unittest.TestCase):
         a._on_nodes_found({"source": {"name": "bf"}})
         self.assertEqual(a.meters.started, [])
         self.assertFalse(a._finding_nodes)            # a later show can look again
+
+    def test_hiding_the_window_cancels_a_pending_retry(self):
+        a = self.make(wanted=False)
+        a.cfg = {"prefs": {"meters": True}}
+        a._levels, a._levels_dirty = {"in:AN1": (0, 0)}, True
+        generation = a.meters._generation
+        a.update_meters()                             # nothing runs yet, but a retry may be waiting
+        self.assertGreater(a.meters._generation, generation)
+        self.assertEqual((a._levels, a._levels_dirty, a.pushed), ({}, False, []))
 
 
 if __name__ == "__main__":

@@ -32,9 +32,13 @@
     <display_length compare="ge">560</display_length>
   </requires>
   <releases>
-    <release version="1.1.2" date="2026-12-11">
+    <release version="1.1.2" date="2026-12-26">
       <description>
         <ul>
+          <li>Dim stays on when you switch between headphones and speakers</li>
+          <li>Quitting lets a running fade finish</li>
+          <li>Undo is available right after every action, and typing a level in Routing no longer connects the square first</li>
+          <li>Many smaller fixes to faders, meters, keyboard use and layout</li>
           <li>The window no longer freezes for a moment when it comes back from another workspace</li>
         </ul>
       </description>

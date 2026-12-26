@@ -97,7 +97,8 @@ function renderOffline() {
   if (connected) {
     if (offline) { offline.remove(); offline = null; }
     pagesEl.hidden = false;
-    if (!current) show(ORDER.includes(state.page) ? state.page : "overview", false);   // first connect
+    const page = ORDER.includes(state.page) ? state.page : "overview";
+    if (current !== page) show(page, false);      // first connect, or switched while unplugged
     return;
   }
   pagesEl.hidden = true;

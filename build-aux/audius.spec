@@ -96,7 +96,11 @@ appstreamcli validate --no-net --explain %{buildroot}%{_metainfodir}/%{app_id}.m
 %{_sysconfdir}/pki/rpm-gpg/RPM-GPG-KEY-djshiye-%{name}
 
 %changelog
-* Fri Dec 11 2026 Dino Klisura <115914552+djshiye@users.noreply.github.com> - 1.1.2-1
+* Sat Dec 26 2026 Dino Klisura <115914552+djshiye@users.noreply.github.com> - 1.1.2-1
+- Full audit: Dim stays on when you switch between headphones and speakers, Undo is available
+  right after every action, and double-clicking a routing square no longer connects it first
+- Quitting lets a running fade finish instead of leaving the output partway
+- The one-time notice about a saved headphone volume is really shown
 - The window no longer freezes while the level meters look for the Babyface in PipeWire
   (when it comes back from another workspace, or for up to 3 s if PipeWire is stuck)
 

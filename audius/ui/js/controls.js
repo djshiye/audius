@@ -206,8 +206,8 @@ export class Slider {
       },
       move: (e, ctx, sx) => {
         const fine = e.shiftKey ? 0.25 : 1;
-        ctx.pos = clamp(ctx.pos + (sx * fine) / ctx.w, 0, dbToPos(this.max));
-        const db = posToDb(ctx.pos);
+        ctx.pos += (sx * fine) / ctx.w;      // unclamped, so the thumb meets the pointer again after an overshoot
+        const db = posToDb(clamp(ctx.pos, 0, dbToPos(this.max)));
         this.commit(db === null ? null : Math.round(db * 10) / 10, ctx.g);
       },
       end: (e, ctx) => {
@@ -337,8 +337,8 @@ export class VFader {
       },
       move: (e, ctx, sx, sy) => {
         const fine = e.shiftKey ? 0.25 : 1;
-        ctx.pos = clamp(ctx.pos - (sy * fine) / height, 0, dbToPos(this.max));
-        const v = posToDb(ctx.pos);
+        ctx.pos -= (sy * fine) / height;     // unclamped, see Slider
+        const v = posToDb(clamp(ctx.pos, 0, dbToPos(this.max)));
         this.commit(v === null ? null : Math.round(v * 10) / 10, ctx.g);
       },
       end: (e, ctx) => { this.dragging = false; this.onEnd && this.onEnd(ctx.g); },
@@ -504,7 +504,7 @@ export class Dial {
       move: (e, ctx, sx, sy) => {
         const fine = e.shiftKey ? 0.25 : 1;
         const range = this.max - this.min;
-        ctx.raw = clamp(ctx.raw + ((sx - sy) * fine * range) / 300, this.min, this.max);
+        ctx.raw += ((sx - sy) * fine * range) / 300;
         const v = clamp(Math.round(ctx.raw / this.step) * this.step, this.min, this.max);
         if (v !== this.value) this.commit(v, ctx.g, false);
       },
@@ -622,8 +622,8 @@ export class Pan {
       start: () => { this.dragging = true; return { g: newGesture(), raw: this.value }; },
       move: (e, ctx, sx, sy) => {
         const fine = e.shiftKey ? 0.25 : 1;
-        ctx.raw = clamp(ctx.raw + ((sx - sy) * fine) / 110, -1, 1);
-        const v = Math.abs(ctx.raw) < 0.025 ? 0 : ctx.raw;           // gentle detent at centre
+        ctx.raw += ((sx - sy) * fine) / 110;
+        const v = Math.abs(ctx.raw) < 0.025 ? 0 : clamp(ctx.raw, -1, 1);           // gentle detent at centre
         this.commit(Math.round(v * 100) / 100, ctx.g);
       },
       end: (e, ctx) => { this.dragging = false; this.onEnd && this.onEnd(ctx.g); },

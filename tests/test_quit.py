@@ -47,6 +47,14 @@ class WriterStop(unittest.TestCase):
         self.assertLessEqual(max(values), end)
         self.assertTrue(self.ctl.closed)
 
+    def test_a_finishing_fade_keeps_its_pace(self):
+        self.writer.ramp(VOLUME, bf.db_to_raw(-40), 0.3)
+        time.sleep(0.05)
+        self.writer.stop()
+        self.writer.join(2)
+        # one write per STEP, not a flood of USB transfers while it waits to finish
+        self.assertLessEqual(len(self.ctl.log), 0.3 / bf.Writer.STEP + 5)
+
     def test_queued_writes_are_sent(self):
         self.writer.set("Mic-AN1 Gain", 20)
         self.writer.stop()
