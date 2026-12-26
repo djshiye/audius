@@ -81,6 +81,7 @@ class Mixer:
         self.listener = None            # callback(patch dict)
         self.toast = None               # callback(text)
         self._vol_confirmed = {}        # outpair -> clock() of last Audius volume write
+        self._vol_set_here = set()      # outpairs whose volume this Audius has set
         self._fade_until = {}           # outpair -> clock() when a takeover fade ends
         self._undo, self._redo = [], []
         self._gesture = None            # (id, label, snapshot before)
@@ -227,14 +228,31 @@ class Mixer:
         o_l, o_r = OUT_PAIRS[out]
         return self.dev.values[bf.volume_ctl(o_l)], self.dev.values[bf.volume_ctl(o_r)]
 
+    def volume_set_this_boot(self, out):
+        """Whether Audius has set this volume since the computer started, wherever it is now."""
+        if self.cfg["volumes"].get(out) is None:
+            return False
+        return out in self._vol_set_here or (self.boot is not None and self.cfg.get("volumes_boot") == self.boot)
+
+    def last_volume(self, out):
+        """The last level (dB) Audius set since the computer started, or None: not set, or silence.
+        The knob or another app may have moved the volume since."""
+        if not self.volume_set_this_boot(out):
+            return None
+        db = self.cfg["volumes"][out]
+        return round(db, 2) if bf.even(bf.db_to_raw(db)) else None
+
+    def limit(self, out):
+        return float(self.cfg["limits"].get(out, 0.0))
+
     def volume_written(self, out):
         """Whether the driver holds the volume Audius set, in this boot. A volume that was never
         written this boot reads 0 and lives only on the device (its knob and its own memory). One
         that matches a level Audius set in an earlier boot was put back by the boot-time restore,
         and the knob may have moved it since, so it doesn't count."""
-        mem = self.cfg["volumes"].get(out)
-        if mem is None or self.cfg.get("volumes_boot") != self.boot:
+        if not self.volume_set_this_boot(out):
             return False
+        mem = self.cfg["volumes"][out]
         left, right = self.volume_raw(out)
         level = max(left, right)
         expected = bf.even(bf.db_to_raw(mem))
@@ -519,9 +537,8 @@ class Mixer:
     def set_volume(self, out, db, gesture=None, force_fade=False, emit=True):
         """Output volume. Safe against the hardware knob: unless Audius set this output
         recently, the change fades in from quiet instead of jumping."""
-        limit = float(self.cfg["limits"].get(out, 0.0))
         if db is not None:
-            db = min(float(db), limit)
+            db = min(float(db), self.limit(out))
         o_l, o_r = OUT_PAIRS[out]
         cur_l, cur_r = self.volume_raw(out)
         pan = (balance(cur_l, cur_r) or 0.0) if self.volume_written(out) else 0.0
@@ -530,6 +547,7 @@ class Mixer:
             self.cfg["volumes"] = {}
             self.cfg["volumes_boot"] = self.boot
         self.cfg["volumes"][out] = db if db is not None else -120.0
+        self._vol_set_here.add(out)
         self.cfg.changed()
         now = self.clock()
         fading = now < self._fade_until.get(out, 0.0)
@@ -553,10 +571,13 @@ class Mixer:
         if emit:
             self._emit()
 
-    def forget_volumes(self):
-        """The window was away: the knob may have moved any volume."""
-        if self._vol_confirmed:
-            self._vol_confirmed.clear()
+    def forget_volumes(self, before=None):
+        """The window was away: the knob may have moved any volume. With `before` (a clock() time),
+        only volumes last set by then."""
+        gone = [o for o, t in self._vol_confirmed.items() if before is None or t <= before]
+        if gone:
+            for o in gone:
+                del self._vol_confirmed[o]
             self._dirty.add("outputs")
             self._emit()
 
@@ -919,7 +940,7 @@ class Mixer:
                 "audible": self.audible(o), "dimmed": self.dimmed(o),
                 "volume_db": self.volume_db(o), "volume_known": self.volume_known(o),
                 "balance": round(balance(left, right) or 0.0, 3), "volume_fresh": self.volume_fresh(o),
-                "limit_db": float(self.cfg["limits"].get(o, 0.0)),
+                "limit_db": self.limit(o),
                 "knob": self.knob_output(o),
             })
         return out

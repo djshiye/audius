@@ -48,7 +48,7 @@ device never reports back. Its front-panel knob changes things Audius can't see.
 
 - **Nothing is written on startup.** Audius only shows what the driver last sent.
 - **Volume changes fade in.** If Audius hasn't set an output in the last 45 s (or you've been in
-  another window, possibly turning the knob), the next change fades in from −60 dB over 0.7 s
+  another window for 5 s, possibly turning the knob), the next change fades in from −60 dB over 0.7 s
   instead of jumping. Each output has a **ceiling** you choose (default 0 dB).
 - **The knob wins.** Audius can't see where the knob is, so once you've used it (or after a
   restart), scrolling a volume in Audius does nothing but tell you so. Turn the knob, or drag the
@@ -56,6 +56,10 @@ device never reports back. Its front-panel knob changes things Audius can't see.
 - **Headphones/Speakers on and off** work through the routing, never the volume, so they don't fight
   the knob.
 - **48V** asks before switching on. Scenes and undo never touch volume or 48V.
+
+- **Other programs get the same rules.** SoundMix can pick a preset and set the headphone and
+  speaker volumes through Audius. Audius decides how, and refuses what it can't do safely
+  ([docs/LISTEN1.md](docs/LISTEN1.md)).
 
 ## Install
 
@@ -102,6 +106,8 @@ cleanup for already-affected controls are in [docs/KERNEL-BUG.md](docs/KERNEL-BU
   window is visible (GNOME shows its microphone indicator meanwhile).
 - `audius/app.py`: the native GTK 4 window (transparent header bar, real window controls) hosting
   the interface in WebKitGTK through a custom `audius://` scheme; messages go both ways.
+- `audius/listen.py`: the "Listen on" control for SoundMix on the session bus. The bus can start
+  Audius for it without a window; it leaves again after three idle minutes.
 - `audius/ui/`: the interface: plain HTML, CSS and JavaScript modules, no build step.
 
 ### Keep the knob's volume at startup

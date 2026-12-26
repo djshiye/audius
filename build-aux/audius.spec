@@ -6,7 +6,7 @@
 %global __brp_python_bytecompile %{nil}
 
 Name:           audius
-Version:        1.1.2
+Version:        1.2.0
 # CI appends .<commit count> so every build from main is a newer release.
 Release:        1%{?release_suffix}%{?dist}
 Summary:        Gain, monitoring and routing for the RME Babyface Pro FS
@@ -56,6 +56,8 @@ install -d %{buildroot}%{_bindir}
 printf '#!/usr/bin/python3 -sP\nimport sys\nsys.path.insert(0, "%{_datadir}/%{name}")\nfrom audius.app import main\nsys.exit(main())\n' > %{buildroot}%{_bindir}/audius
 chmod 0755 %{buildroot}%{_bindir}/audius
 install -Dpm 0644 data/%{app_id}.desktop %{buildroot}%{_datadir}/applications/%{app_id}.desktop
+# Lets the session bus start Audius without a window for SoundMix (docs/LISTEN1.md).
+install -Dpm 0644 data/%{app_id}.service %{buildroot}%{_datadir}/dbus-1/services/%{app_id}.service
 install -Dpm 0644 data/%{app_id}.metainfo.xml %{buildroot}%{_metainfodir}/%{app_id}.metainfo.xml
 install -Dpm 0644 data/icons/%{app_id}.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/%{app_id}.svg
 install -Dpm 0644 data/icons/%{app_id}-symbolic.svg %{buildroot}%{_datadir}/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg
@@ -78,10 +80,11 @@ appstreamcli validate --no-net --explain %{buildroot}%{_metainfodir}/%{app_id}.m
 
 %files
 %license LICENSE
-%doc README.md docs/KERNEL-BUG.md
+%doc README.md docs/KERNEL-BUG.md docs/LISTEN1.md
 %{_bindir}/audius
 %{_datadir}/%{name}/
 %{_datadir}/applications/%{app_id}.desktop
+%{_datadir}/dbus-1/services/%{app_id}.service
 %{_metainfodir}/%{app_id}.metainfo.xml
 %{_datadir}/icons/hicolor/scalable/apps/%{app_id}.svg
 %{_datadir}/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg
@@ -96,6 +99,12 @@ appstreamcli validate --no-net --explain %{buildroot}%{_metainfodir}/%{app_id}.m
 %{_sysconfdir}/pki/rpm-gpg/RPM-GPG-KEY-djshiye-%{name}
 
 %changelog
+* Sat Dec 26 2026 Dino Klisura <115914552+djshiye@users.noreply.github.com> - 1.2.0-1
+- SoundMix can show the listening presets and the headphone and speaker volumes, with the same
+  protections as the Audius window; Audius answers it without opening a window
+- Volumes set in the Audius window stop counting as fresh once it has been in the background
+  for 5 seconds, not only when you come back to it
+
 * Sat Dec 26 2026 Dino Klisura <115914552+djshiye@users.noreply.github.com> - 1.1.2-1
 - Full audit: Dim stays on when you switch between headphones and speakers, Undo is available
   right after every action, and double-clicking a routing square no longer connects it first
