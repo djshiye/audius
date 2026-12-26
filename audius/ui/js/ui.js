@@ -141,7 +141,8 @@ export function toast(text, action) {
   const t = h("div", { class: "toast" }, h("span", {}, text),
     action ? h("button", { class: "btn small accent", onclick: () => { action.run(); dismiss(); } }, action.label) : null);
   toastBox.append(t);
-  let timer = setTimeout(dismiss, action ? 6000 : 3800);
+  // Long enough to read: about 18 characters a second for the longer notices.
+  let timer = setTimeout(dismiss, Math.max(action ? 6000 : 3800, text.length * 55));
   t.addEventListener("pointerenter", () => clearTimeout(timer));
   t.addEventListener("pointerleave", () => { timer = setTimeout(dismiss, 2000); });
   function dismiss() {

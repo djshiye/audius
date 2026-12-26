@@ -164,5 +164,6 @@ Private repo `audius`. `install.sh` installs for the current user (no sudo): the
 
 - Separate *Speakers* and *Headphones* sound outputs for apps (Pro Audio profile + loopback nodes),
   which also unlocks meters for all 12 inputs. Opt-in only, since it changes the desktop's audio setup.
-- A compact quick panel (GNOME Shell extension) for Listen on + volume.
+- No status bar or GNOME panel here: that is SoundMix's job (decided 2026-12-26). SoundMix opens
+  Audius through `io.github.djshiye.Audius.desktop`, so that name stays stable.
 - Talkback (momentary mic into the headphones). DIM shipped 2026-10-07.
