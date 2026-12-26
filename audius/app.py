@@ -1,4 +1,7 @@
-"""Audius: a native GTK window hosting the web-rendered control surface."""
+"""Audius: a native GTK window hosting the web-rendered control surface.
+
+The same process answers other programs on the session bus (listen.py). When one of them starts
+it, there is no window and no page until the user opens Audius, and it leaves when it is idle."""
 import argparse
 import json
 import logging
@@ -18,12 +21,14 @@ from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, WebKit  # noqa: E40
 from gi.repository import JavaScriptCore as JSC  # noqa: E402
 
 from . import __version__  # noqa: E402
-from . import alsa, babyface, bootstate, meters, pipewire  # noqa: E402
+from . import alsa, babyface, bootstate, listen, meters, pipewire  # noqa: E402
 from .config import CONFIG_DIR, Config  # noqa: E402
 from .mixer import Mixer  # noqa: E402
 
 log = logging.getLogger("audius")
 APP_ID = "io.github.djshiye.Audius"
+AWAY_TIME = 5           # s in the background, long enough to have reached for the knob
+IDLE_TIME = 180         # s without a request before an Audius with no window leaves
 UI_DIR = Path(__file__).resolve().parent / "ui"
 PAGES = (("overview", "Overview", "audius-overview-symbolic"),
          ("mixer", "Mixer", "audius-mixer-symbolic"),
@@ -125,6 +130,7 @@ class Window(Adw.ApplicationWindow):
         sm.connect("notify::dark", lambda *_: self._sync_theme())
         self._sync_theme()
         self._inactive_since = None
+        self._away_id = None
         self._suppress_nav = False
 
     def _sync_theme(self):
@@ -145,14 +151,25 @@ class Window(Adw.ApplicationWindow):
             self._suppress_nav = False
 
     def _on_active(self, *_):
+        if self._away_id:
+            GLib.source_remove(self._away_id)
+            self._away_id = None
         if self.is_active():
-            if self._inactive_since is not None and time.monotonic() - self._inactive_since > 5:
-                # Away long enough to have reached for the knob.
+            if self._inactive_since is not None and time.monotonic() - self._inactive_since > AWAY_TIME:
                 if self.app.mixer:
                     self.app.mixer.forget_volumes()
             self._inactive_since = None
         else:
             self._inactive_since = time.monotonic()
+            self._away_id = GLib.timeout_add_seconds(AWAY_TIME, self._on_away)
+
+    def _on_away(self):
+        """Still in the background: volumes set from the window no longer count as fresh, also for
+        other programs (listen.py). What those set in the meantime does, until the window is back."""
+        self._away_id = None
+        if self.app.mixer:
+            self.app.mixer.forget_volumes(before=self._inactive_since)
+        return False
 
     def remember_geometry(self):
         w = self.app.cfg["window"]
@@ -168,8 +185,9 @@ class Window(Adw.ApplicationWindow):
 class App(Adw.Application):
     def __init__(self, args):
         # Screenshot runs get their own id each time, so the shell doesn't restore an old geometry.
-        super().__init__(application_id=APP_ID if not args.screenshot else f"{APP_ID}.Shot{os.getpid()}",
-                         flags=Gio.ApplicationFlags.NON_UNIQUE if args.screenshot else Gio.ApplicationFlags.DEFAULT_FLAGS)
+        flags = (Gio.ApplicationFlags.NON_UNIQUE if args.screenshot else
+                 Gio.ApplicationFlags.IS_SERVICE if args.service else Gio.ApplicationFlags.DEFAULT_FLAGS)
+        super().__init__(application_id=APP_ID if not args.screenshot else f"{APP_ID}.Shot{os.getpid()}", flags=flags)
         self.args = args
         # The demo never touches your real settings.
         self.cfg = Config(CONFIG_DIR / ("demo.json" if args.demo else "config.json"),
@@ -177,6 +195,8 @@ class App(Adw.Application):
         self.dev = None
         self.mixer = None
         self._quit_id = None
+        self._last_used = time.monotonic()
+        self.bus = listen.ListenObject(listen.Listen(lambda: self.mixer), self._on_used)
         self.win = None
         self.web = None
         self.page = args.page or self.cfg["ui"].get("page", "overview")
@@ -198,6 +218,28 @@ class App(Adw.Application):
             self.meters = meters.Meters(self._on_levels)
             self.meters.discover = self.find_nodes_async
             self.meters.on_channels = self._on_meter_channels
+
+    # ------------------------------------------------------------------ session bus
+    def do_dbus_register(self, connection, object_path):
+        if not Adw.Application.do_dbus_register(self, connection, object_path):
+            return False
+        if not self.args.screenshot:
+            self.bus.export(connection)     # before the name is taken, so no caller finds it missing
+        return True
+
+    def do_dbus_unregister(self, connection, object_path):
+        self.bus.unexport()
+        Adw.Application.do_dbus_unregister(self, connection, object_path)
+
+    def _on_used(self):
+        self._last_used = time.monotonic()
+
+    def _leave_when_idle(self):
+        if self.win or self._quit_id or time.monotonic() - self._last_used < IDLE_TIME:
+            return
+        if not (self.dev and self.dev.writing()):
+            log.info("no window and nothing to do: leaving")
+            self.finish_and_quit()
 
     # ------------------------------------------------------------------ lifecycle
     def do_startup(self):
@@ -223,15 +265,18 @@ class App(Adw.Application):
         close.connect("activate", lambda *_: self.win and self.win.close())
         self.add_action(close)
         self.set_accels_for_action("app.close", ["<Control>w"])
+        self.connect_device()       # only reads; nothing is written until someone asks for a change
+        GLib.timeout_add_seconds(2, self._tick)
+        if self.args.service:
+            self.hold()             # no window keeps it running; _leave_when_idle ends it
 
     def do_activate(self):
+        if self._quit_id:       # opened again while the last fade was finishing: stay
+            GLib.source_remove(self._quit_id)
+            self._quit_id = None
         if self.win:
-            if self._quit_id:       # opened again while the last fade was finishing: stay
-                GLib.source_remove(self._quit_id)
-                self._quit_id = None
             self.win.present()
             return
-        self.connect_device()
         self.win = Window(self)
         self.win.select_page(self.page)
         self.win.connect("notify::visible", lambda *_: self.update_meters())
@@ -239,7 +284,6 @@ class App(Adw.Application):
         surface = self.win.get_surface()
         if surface is not None:
             surface.connect("notify::state", lambda *_: self.update_meters())
-        GLib.timeout_add_seconds(2, self._tick)
         if self.args.screenshot:
             GLib.timeout_add(15000, lambda: (log.error("screenshot timed out"), self.quit()))
 
@@ -275,6 +319,7 @@ class App(Adw.Application):
             self.cfg.save()
         if self.dev:
             self.dev.close()
+            self.dev = self.mixer = None
         Adw.Application.do_shutdown(self)
 
     # ------------------------------------------------------------------ device
@@ -293,7 +338,7 @@ class App(Adw.Application):
         if self.args.demo:
             babyface.demo_volumes(self.dev, self.cfg)
         self.mixer = Mixer(self.dev, self.cfg)
-        self.mixer.listener = self.push
+        self.mixer.listener = self._on_mixer_change
         self.mixer.toast = lambda text: self.push({"toast": {"text": text}})
         self._boot_state_notice()
         self.dev.on_gone = self._on_gone
@@ -302,7 +347,12 @@ class App(Adw.Application):
         if self._poll_id:
             GLib.source_remove(self._poll_id)
             self._poll_id = None
+        self.bus.publish()
         return True
+
+    def _on_mixer_change(self, patch):
+        self.push(patch)
+        self.bus.publish()
 
     def _boot_state_notice(self):
         """Once: the saved sound state would pull an output to an old level at the next boot
@@ -330,6 +380,7 @@ class App(Adw.Application):
         self.dev = None
         self.mixer = None
         self.push({"device": {"connected": False}})
+        self.bus.publish()
         self._start_polling()
 
     def _start_polling(self):
@@ -351,6 +402,7 @@ class App(Adw.Application):
         return False
 
     def _tick(self):
+        self._leave_when_idle()
         if self.mixer:
             self.mixer.expire()
             rate = self.dev.stream_rate()
@@ -505,6 +557,8 @@ class App(Adw.Application):
         return False
 
     def push(self, patch):
+        if not self.win:        # nobody is looking; a page that opens later asks for the full state
+            return
         if not self.ready:
             self._queue.append(patch)
             return
@@ -719,10 +773,23 @@ def main(argv=None):
     parser.add_argument("--wait", type=int, default=900, metavar="MS", help="delay before a screenshot")
     parser.add_argument("--eval", metavar="JS", help=argparse.SUPPRESS)
     parser.add_argument("--offline", action="store_true", help=argparse.SUPPRESS)
+    # D-Bus starts Audius with this (data/io.github.djshiye.Audius.service): no window.
+    parser.add_argument("--gapplication-service", dest="service", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--version", action="version", version=f"Audius {__version__}")
     args = parser.parse_args(argv)
     if args.eval and not args.demo:
         parser.error("--eval only runs with --demo")
     logging.basicConfig(level=logging.DEBUG if args.debug else logging.INFO, format="audius: %(message)s")
     app = App(args)
+    if args.demo and not args.screenshot:
+        # A running Audius, maybe without a window, would answer instead and change the real Babyface.
+        try:
+            app.register(None)
+            running = app.get_is_remote()
+        except GLib.Error:      # --gapplication-service with the name taken
+            running = True
+        if running:
+            log.error("Audius is already running, so the demo can't start. Quit it with: "
+                      "gapplication action %s quit", APP_ID)
+            return 1
     return app.run([sys.argv[0]])

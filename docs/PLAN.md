@@ -94,6 +94,9 @@ ADAT 1/2), `ADAT3–8`. Outputs: `AN1 AN2` (XLR, the speakers), `PH3 PH4` (both 
   listening presets, DIM, volume takeover and ceilings, link/unlink, scenes, gesture-grouped undo/redo.
 - `meters.py`: `pipewiresrc ! level` pipelines for the Babyface source and the sink monitor. They run only
   while the window is visible; GNOME's microphone indicator is expected while they run.
+- `listen.py`: `io.github.djshiye.Audius.Listen1` on the session bus, for SoundMix (`docs/LISTEN1.md`).
+  Window and service are one process: `App` owns the device, a window only shows it. Started by D-Bus
+  (`--gapplication-service`) there is no window or page, nothing is written, and it leaves when idle.
 - `config.py`: `~/.config/audius/config.json` (names, links, memories, scenes, prefs, limits).
   Atomic writes, debounced. The device state itself lives in ALSA (`alsa-state` persists it).
 
@@ -165,5 +168,6 @@ Private repo `audius`. `install.sh` installs for the current user (no sudo): the
 - Separate *Speakers* and *Headphones* sound outputs for apps (Pro Audio profile + loopback nodes),
   which also unlocks meters for all 12 inputs. Opt-in only, since it changes the desktop's audio setup.
 - No status bar or GNOME panel here: that is SoundMix's job (decided 2026-12-26). SoundMix opens
-  Audius through `io.github.djshiye.Audius.desktop`, so that name stays stable.
+  Audius through `io.github.djshiye.Audius.desktop` and controls it through Listen1, so those names
+  stay stable.
 - Talkback (momentary mic into the headphones). DIM shipped 2026-10-07.

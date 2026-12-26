@@ -32,6 +32,13 @@
     <display_length compare="ge">560</display_length>
   </requires>
   <releases>
+    <release version="1.2.0" date="2026-12-26">
+      <description>
+        <ul>
+          <li>SoundMix can pick your listening preset and set the headphone and speaker volumes, with Audius's own protections</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.1.2" date="2026-12-26">
       <description>
         <ul>

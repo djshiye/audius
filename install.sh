@@ -12,6 +12,7 @@ BIN="$HOME/.local/bin"
 uninstall() {
   rm -rf "$PREFIX"
   rm -f "$BIN/audius" "$DATA/applications/$APP_ID.desktop" "$DATA/metainfo/$APP_ID.metainfo.xml" \
+        "$DATA/dbus-1/services/$APP_ID.service" \
         "$DATA/icons/hicolor/scalable/apps/$APP_ID.svg" "$DATA/icons/hicolor/symbolic/apps/$APP_ID-symbolic.svg"
   update-desktop-database -q "$DATA/applications" 2>/dev/null || true
   gtk-update-icon-cache -q -t -f "$DATA/icons/hicolor" 2>/dev/null || true
@@ -40,7 +41,7 @@ if (( ${#missing[@]} )); then
 fi
 
 rm -rf "$PREFIX"
-mkdir -p "$PREFIX" "$BIN" "$DATA/applications" "$DATA/metainfo" \
+mkdir -p "$PREFIX" "$BIN" "$DATA/applications" "$DATA/metainfo" "$DATA/dbus-1/services" \
          "$DATA/icons/hicolor/scalable/apps" "$DATA/icons/hicolor/symbolic/apps"
 cp -r "$SRC/audius" "$PREFIX/"
 find "$PREFIX" -name __pycache__ -prune -exec rm -rf {} +
@@ -61,6 +62,8 @@ place() {
   cat > "$tmp"; chmod 644 "$tmp"; mv -f "$tmp" "$1"
 }
 sed "s|^Exec=audius|Exec=$BIN/audius|" "$SRC/data/$APP_ID.desktop" | place "$DATA/applications/$APP_ID.desktop"
+# Lets SoundMix start Audius without a window (docs/LISTEN1.md).
+sed "s|^Exec=/usr/bin/audius|Exec=$BIN/audius|" "$SRC/data/$APP_ID.service" | place "$DATA/dbus-1/services/$APP_ID.service"
 place "$DATA/metainfo/$APP_ID.metainfo.xml" < "$SRC/data/$APP_ID.metainfo.xml"
 place "$DATA/icons/hicolor/scalable/apps/$APP_ID.svg" < "$SRC/data/icons/$APP_ID.svg"
 place "$DATA/icons/hicolor/symbolic/apps/$APP_ID-symbolic.svg" < "$SRC/data/icons/$APP_ID-symbolic.svg"
