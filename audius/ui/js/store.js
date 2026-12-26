@@ -16,7 +16,11 @@ export function apply(patch) {
   const changed = new Set();
   for (const [k, v] of Object.entries(patch)) {
     if (k === "sends") {
-      for (const [sid, outs] of Object.entries(v)) state.sends[sid] = { ...(state.sends[sid] || {}), ...outs };
+      if ("strips" in patch) {
+        state.sends = v;
+      } else {
+        for (const [sid, outs] of Object.entries(v)) state.sends[sid] = { ...(state.sends[sid] || {}), ...outs };
+      }
     } else if (k === "raw") {
       Object.assign(state.raw, v);
     } else if (k === "device") {

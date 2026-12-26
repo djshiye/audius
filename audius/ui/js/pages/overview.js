@@ -1,5 +1,5 @@
 // Overview: the daily screen. Where you listen, your mic, and what you hear.
-import { h, ico, clear, menu, confirmPop, renameable } from "../ui.js";
+import { h, ico, clear, menu, closePopover, isPopoverOpen, confirmPop, renameable } from "../ui.js";
 import { state, subscribe, strip, output, input, sendOf } from "../store.js";
 import { send, frameSender } from "../bridge.js";
 import { Segmented, Slider, Dial, pill } from "../controls.js";
@@ -13,6 +13,7 @@ const stripIcon = (s) => (s.kind === "pb" ? "computer" : s.channels[0].startsWit
 
 let root, listen, grid, more, moreGrid, moreBtn;
 const cards = [];
+let cleanups = [];
 
 export function mount(el) {
   root = h("div", { class: "page-inner overview" });
@@ -58,9 +59,12 @@ function syncMore() {
 }
 
 function build() {
+  for (const fn of cleanups) fn();
+  cleanups = [];
   cards.length = 0;
   clear(grid);
   clear(moreGrid);
+  if (!state.inputs.length || !state.outputs.length) return;
   const hero = inputCard("AN1", true);
   const outs = [outputCard("PH3"), outputCard("AN1")];
   const others = ["AN2", "IN3", "IN4"].map((ch) => inputCard(ch, false));
@@ -90,9 +94,9 @@ function inputCard(ch, hero) {
     onEnd: () => { sender.flush(); send("end_gesture"); },
   });
   const peak = h("span", { class: "peak num" }, "");
-  const clip = h("button", { class: "clip-badge", hidden: true, title: "Lower the gain, then click to clear" }, "Clipped");
+  const clip = h("button", { class: "clip-badge", hidden: !meters.clipped(channel), title: "Lower the gain, then click to clear" }, "Clipped");
   clip.addEventListener("click", () => { meters.clearClip(channel); clip.hidden = true; });
-  meters.onClip(() => { clip.hidden = !meters.clipped(channel); });
+  cleanups.push(meters.onClip(() => { clip.hidden = !meters.clipped(channel); }));
 
   const b = new meters.Ballistics();
   let shown = null, lastT = 0;
@@ -164,6 +168,7 @@ function inputCard(ch, hero) {
     name: () => inp().name,
     inputs() {
       const i = inp();
+      if (!i) return;
       title.textContent = i.name;
       dial.set(i.gain_db);
       value.textContent = fmtGain(dial.value, i.gain_step);
@@ -206,8 +211,9 @@ function outputCard(outId) {
     onEnd: () => volSender.flush(),
     onHeld: () => heldHint(output(outId)),
   });
+  volValue.addEventListener("dblclick", () => vol.edit(volValue));
   const hintText = h("span", {});
-  const startDb = () => state.prefs.speaker_start_db ?? -40;
+  const startDb = () => Math.min(state.prefs.speaker_start_db ?? -40, output(outId)?.limit_db ?? 0);
   const startBtn = h("button", { class: "link-btn", onclick: () => send("volume", { out: outId, db: startDb() }) });
   const silentHint = h("div", { class: "inline-hint", hidden: true }, hintText, startBtn);
   const volRow = h("div", { class: "vol-row" },
@@ -222,14 +228,17 @@ function outputCard(outId) {
     if (!s) continue;
     rowCtl.push(mixRow(s, outId, rows));
   }
-  const addBtn = h("button", { class: "btn small plain add-source" }, ico("plus"), "Add source");
+  const addBtn = h("button", { class: "btn small plain add-source", "aria-haspopup": "menu", "aria-expanded": "false" }, ico("plus"), "Add source");
   addBtn.addEventListener("click", () => {
+    if (isPopoverOpen(addBtn)) { closePopover(); return; }
     const have = new Set(state.overview_sources[outId] || []);
     const options = state.strips.filter((s) => s.visible && !have.has(s.id));
-    menu(addBtn, options.length ? [{ heading: "Show on this card" }, ...options.map((s) => ({
-      label: s.name, icon: stripIcon(s),
-      action: () => send("overview_sources", { out: outId, ids: [...have, s.id] }),
-    }))] : [{ heading: "Every source is already here" }], { align: "start" });
+    const items = have.size >= 8 ? [{ heading: "Up to 8 sources per card" }]
+      : options.length ? [{ heading: "Show on this card" }, ...options.map((s) => ({
+        label: s.name, icon: stripIcon(s),
+        action: () => send("overview_sources", { out: outId, ids: [...have, s.id] }),
+      }))] : [{ heading: "Every source is already here" }];
+    menu(addBtn, items, { align: "start" });
   });
 
   const el = h("section", { class: "card out-card", "aria-label": o0.name },
@@ -237,6 +246,7 @@ function outputCard(outId) {
 
   function outputs() {
     const o = output(outId);
+    if (!o) return;
     title.textContent = o.name;
     el.classList.toggle("is-off", !o.on);
     offBtn.hidden = o.on;
@@ -244,14 +254,14 @@ function outputCard(outId) {
     dimPill.lastChild.textContent = `Dimmed ${fmtDb(state.prefs.dim_db ?? -20, { digits: 0 })}`;
     vol.setMax(o.limit_db);
     const unknown = !o.volume_known;
-    vol.setHeld(unknown);
+    vol.setHeld(unknown, o.knob ? "On the knob" : "Not set");
     vol.el.classList.toggle("ghost", unknown && !vol.dragging);
     if (!vol.dragging) {
       vol.set(unknown ? null : o.volume_db);
       volValue.textContent = unknown ? (o.knob ? "On the knob" : "Not set") : fmtDb(o.volume_db);
     }
     volValue.classList.toggle("dimmer", unknown);
-    volValue.title = !unknown ? "" : o.knob ? KNOB_HELD_TEXT
+    volValue.title = !unknown ? "Double-click to type a volume" : o.knob ? KNOB_HELD_TEXT
       : "Audius hasn’t set this volume since your computer started, so it is wherever the Babyface has it. Drag the handle to set it; it fades in from quiet.";
     knobNote.hidden = o.volume_fresh || unknown;
     const quiet = unknown || o.volume_db === null || o.volume_db <= -60;
@@ -269,15 +279,20 @@ function outputCard(outId) {
 
 function mixRow(s, outId, container) {
   const sender = frameSender((a) => send("send", a));
-  const value = h("div", { class: "row-value num" });
+  const value = h("div", { class: "row-value num", title: "Double-click to type a level" });
   const st0 = sendOf(s.id, outId);
   const slider = new Slider({
     db: st0.db, label: `${s.name} in ${output(outId).name}`,
-    cmeter: { channels: () => s.meters, offset: () => (slider.db === null ? null
-      : slider.db + (output(outId).dimmed ? (state.prefs.dim_db ?? -20) : 0)) },   // what you actually hear
+    cmeter: { channels: () => s.meters, offset: () => {
+      const o = output(outId);
+      const st = sendOf(s.id, outId);
+      if (!o || !o.on || st.muted || slider.db === null) return null;
+      return slider.db + (o.dimmed ? (state.prefs.dim_db ?? -20) : 0);
+    } },   // what you actually hear
     onInput: (db, g) => { value.textContent = fmtDb(db); sender({ strip: s.id, out: outId, db, gesture: g }); },
     onEnd: () => { sender.flush(); send("end_gesture"); },
   });
+  value.addEventListener("dblclick", () => slider.edit(value));
   const mute = h("button", { class: "icon-btn mute", "aria-label": `Mute ${s.name}`, title: "Mute" }, ico("speakerSlash"));
   mute.addEventListener("click", () => send("send_mute", { strip: s.id, out: outId, muted: mute.getAttribute("aria-pressed") !== "true" }));
   const remove = h("button", { class: "icon-btn remove", "aria-label": `Remove ${s.name} from this card`, title: "Remove from card" }, ico("xmark"));

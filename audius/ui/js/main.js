@@ -65,6 +65,11 @@ function renderTitlebar() {
 export function show(name, notify = true) {
   if (!PAGES[name]) return;
   closePopover();
+  state.page = name;
+  if (!(state.device && state.device.connected)) {
+    if (notify) send("page", { page: name });
+    return;
+  }
   if (!mounted[name]) {
     const el = h("section", { class: "page", id: `page-${name}`, hidden: true });
     pagesEl.append(el);
@@ -83,7 +88,6 @@ export function show(name, notify = true) {
     }
   }
   current = name;
-  state.page = name;
   if (PAGES[name].shown) PAGES[name].shown();
   if (notify) send("page", { page: name });
 }
@@ -113,24 +117,30 @@ const PRESET_KEYS = { Digit1: "phones_mic", Digit2: "speakers_mic", Digit3: "spe
 
 function keys(e) {
   const mod = e.ctrlKey || e.metaKey;
-  if (mod && !e.shiftKey && /^[1-4]$/.test(e.key)) {
+  if (!mod) return;
+  if (e.key === "+" || e.key === "=" || e.key === "-" || e.key === "0") {
+    e.preventDefault();          // keep the layout at the system text size
+    return;
+  }
+  const active = document.activeElement;
+  if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA")) return;
+  if (!e.shiftKey && /^[1-4]$/.test(e.key)) {
     e.preventDefault();
     show(ORDER[Number(e.key) - 1]);
-  } else if (mod && (e.key === "z" || e.key === "Z")) {
-    if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+  } else if (!(state.device && state.device.connected)) {
+    return;
+  } else if (e.key === "z" || e.key === "Z") {
     e.preventDefault();
     send(e.shiftKey ? "redo" : "undo");
-  } else if (mod && e.key === "y") {
+  } else if (!e.shiftKey && (e.key === "y" || e.key === "Y")) {
     e.preventDefault();
     send("redo");
-  } else if (mod && !e.shiftKey && (e.key === "d" || e.key === "D")) {
+  } else if (!e.shiftKey && (e.key === "d" || e.key === "D")) {
     e.preventDefault();
     toggleDim();
-  } else if (mod && e.shiftKey && PRESET_KEYS[e.code]) {
+  } else if (e.shiftKey && PRESET_KEYS[e.code]) {
     e.preventDefault();
     send("preset", { name: PRESET_KEYS[e.code] });
-  } else if (mod && (e.key === "+" || e.key === "=" || e.key === "-" || e.key === "0")) {
-    e.preventDefault();          // keep the layout at the system text size
   }
 }
 

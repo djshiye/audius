@@ -15,7 +15,7 @@ const DETAIL = {
   AN1: "XLR 1", AN2: "XLR 2", IN3: "Input 3", IN4: "Input 4",
 };
 
-let root, seg, sub, area, strips = [], master = null;
+let root, seg, segSig = "", sub, area, strips = [], master = null;
 let current = "PH3";
 let fh = 300;
 
@@ -23,7 +23,10 @@ export function mount(el) {
   if (state.ui.mixer_output) current = state.ui.mixer_output;
   root = h("div", { class: "page-inner mixer" });
   el.append(root);
-  seg = new Segmented({ items: outItems(), value: current, label: "Mixing for", onChange: pick });
+  const items = outItems();
+  if (items.length && !items.some((i) => i.value === current)) current = items[0].value;
+  segSig = itemsSig(items);
+  seg = new Segmented({ items, value: current, label: "Mixing for", onChange: pick });
   sub = h("div", { class: "page-sub" });
   root.append(h("div", { class: "toolbar" },
     h("span", { class: "toolbar-label" }, "Mixing for"), seg.el, dimButton(), h("div", { class: "spacer" }), undoGroup(), scenesButton()), sub);
@@ -39,7 +42,10 @@ export function mount(el) {
     });
   }).observe(el);
   subscribe(["strips", "prefs"], () => { refreshItems(); build(); });
-  subscribe(["outputs"], () => { refreshItems(); if (master) master.sync(); });
+  subscribe(["outputs"], () => {
+    if (refreshItems()) build();
+    else if (master) master.sync();
+  });
   subscribe(["sends"], () => strips.forEach((s) => s.sync()));
   subscribe(["meters"], () => strips.forEach((s) => s.meters()));
   build();
@@ -55,19 +61,33 @@ function outItems() {
   return state.outputs.filter((o) => o.visible).map((o) => ({ value: o.id, label: o.name }));
 }
 
+function itemsSig(items) {
+  return items.map((i) => `${i.value}:${i.label}`).join("|");
+}
+
 function refreshItems() {
   const items = outItems();
-  if (!items.some((i) => i.value === current)) current = "PH3";
-  const old = seg.el;
-  seg = new Segmented({ items, value: current, label: "Mixing for", onChange: pick });
-  old.replaceWith(seg.el);
+  let fellBack = false;
+  if (items.length && !items.some((i) => i.value === current)) {
+    current = "PH3";
+    fellBack = true;
+  }
+  const nextSig = itemsSig(items);
+  if (nextSig !== segSig) {
+    segSig = nextSig;
+    const old = seg.el;
+    seg = new Segmented({ items, value: current, label: "Mixing for", onChange: pick });
+    old.replaceWith(seg.el);
+  }
+  return fellBack;
 }
 
 function build() {
   strips = [];
   clear(area);
   const out = output(current);
-  sub.textContent = SUBTITLE[current] || `Each fader sets how loud a source is in ${out ? out.name : "this output"}.`;
+  if (!out) return;
+  sub.textContent = SUBTITLE[current] || `Each fader sets how loud a source is in ${out.name}.`;
   const visible = state.strips.filter((s) => s.visible);
   const groups = [["Inputs", visible.filter((s) => s.kind === "in")], ["Computer", visible.filter((s) => s.kind === "pb")]];
   const scroller = h("div", { class: "strip-scroller" });
@@ -95,12 +115,13 @@ function channelStrip(s) {
   const detail = s.kind === "in"
     ? (s.stereo ? "Stereo" : DETAIL[s.channels[0]] || s.channels[0].replace("ADAT", "Opt ").replace("AS", "Opt "))
     : (s.stereo ? `Ch ${chNum(s.channels[0])}/${chNum(s.channels[1])}` : `Ch ${chNum(s.channels[0])}`);
-  const value = h("div", { class: "strip-value num" });
+  const value = h("div", { class: "strip-value num", title: "Double-click to type a level" });
   const fader = new VFader({
     db: st0.db, height: fh, label: `${s.name} level`,
     onInput: (db, g) => { value.textContent = fmtDb(db, { unit: false }); sender({ strip: s.id, out: current, db, gesture: g }); },
     onEnd: () => { sender.flush(); send("end_gesture"); },
   });
+  value.addEventListener("dblclick", () => fader.edit(value));
   const panVal = h("div", { class: "pan-value num" });
   const pan = new Pan({
     value: st0.pan, label: `${s.name} ${s.stereo ? "balance" : "pan"}`,
@@ -143,19 +164,22 @@ const chNum = (ch) => ({ AN1: 1, AN2: 2, PH3: 3, PH4: 4, AS1: 5, AS2: 6, ADAT3: 
 function masterStrip(outId) {
   const o0 = output(outId);
   const sender = frameSender((a) => send("volume", a));
-  const value = h("div", { class: "strip-value num" });
+  const title = h("div", { class: "strip-name", title: o0.name }, o0.name);
+  renameable(title, { get: () => output(outId).name, set: (v) => send("rename", { id: outId, name: v }) });
+  const value = h("div", { class: "strip-value num", title: "Double-click to type a volume" });
   const fader = new VFader({
     db: o0.volume_db, height: fh, max: o0.limit_db, label: `${o0.name} volume`,
     onInput: (db, g) => { value.textContent = fmtDb(db, { unit: false }); fader.el.classList.remove("ghost"); sender({ out: outId, db, gesture: g }); },
     onEnd: () => sender.flush(),
     onHeld: () => heldHint(output(outId)),
   });
+  value.addEventListener("dblclick", () => fader.edit(value));
   const knob = h("div", {
     class: "master-knob", title: "The knob on your Babyface also changes this volume, and Audius can’t see it. Your next change here fades in from quiet.",
   }, ico("dial"), h("span", {}, "Knob"));
   const power = toggleSwitch({ checked: o0.on, label: `${o0.name} on`, onToggle: (v) => send("output_on", { out: outId, on: v }) });
   const el = h("div", { class: "strip master" },
-    h("div", { class: "strip-head" }, h("div", { class: "strip-name" }, o0.name), h("div", { class: "strip-sub" }, "Volume")),
+    h("div", { class: "strip-head" }, title, h("div", { class: "strip-sub" }, "Volume")),
     h("div", { class: "strip-pan" }, power),
     h("div", { class: "strip-body" }, faderScale(fh), fader.el),
     value,
@@ -163,9 +187,10 @@ function masterStrip(outId) {
   const sync = () => {
     const o = output(outId);
     if (!o) return;
+    title.textContent = o.name;
     const unknown = !o.volume_known;
-    fader.setHeld(unknown);
-    fader.max = o.limit_db;
+    fader.setHeld(unknown, o.knob ? "On the knob" : "Not set");
+    fader.setMax(o.limit_db);
     fader.set(unknown ? null : o.volume_db);
     fader.el.classList.toggle("ghost", unknown && !fader.dragging);
     if (!fader.dragging) value.textContent = unknown ? (o.knob ? "Knob" : "Not set") : fmtDb(o.volume_db, { unit: false });

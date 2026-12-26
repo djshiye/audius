@@ -27,7 +27,7 @@ class Spring {
     if (!this.raf) { this.last = performance.now(); this.raf = requestAnimationFrame((t) => this.step(t)); }
   }
   step(now) {
-    const dt = Math.min(0.032, (now - this.last) / 1000);
+    const dt = Math.max(0, Math.min(0.032, (now - this.last) / 1000));
     this.last = now;
     const k = 260, c = 2 * Math.sqrt(k);     // critically damped, settles in ~0.3 s
     this.vel += (-k * (this.v - this.target) - c * this.vel) * dt;
@@ -60,8 +60,12 @@ function drag(el, { start, move, end }) {
     e.preventDefault();
     try { el.setPointerCapture(e.pointerId); } catch (_) { /* synthetic or already-released pointer */ }
     el.classList.add("dragging");
-    const x0 = e.clientX, y0 = e.clientY;
-    const onMove = (ev) => move(ev, ctx, ev.clientX - x0, ev.clientY - y0);
+    let prevX = e.clientX, prevY = e.clientY;
+    const onMove = (ev) => {
+      const sx = ev.clientX - prevX, sy = ev.clientY - prevY;
+      prevX = ev.clientX; prevY = ev.clientY;
+      move(ev, ctx, sx, sy);
+    };
     const onUp = (ev) => {
       el.removeEventListener("pointermove", onMove);
       el.removeEventListener("pointerup", onUp);
@@ -111,10 +115,11 @@ export class Segmented {
   }
   set(v, animate = true) {
     this.value = v;
+    const hasMatch = this.items.some((it) => it.value === v);
     this.buttons.forEach((b, i) => {
       const on = this.items[i].value === v;
       b.setAttribute("aria-checked", on ? "true" : "false");
-      b.tabIndex = on || (v == null && i === 0) ? 0 : -1;
+      b.tabIndex = on || (!hasMatch && i === 0) ? 0 : -1;
     });
     this.place(animate);
   }
@@ -162,6 +167,7 @@ export class Slider {
     // (wheel, arrows, paging) mean "a bit from here", and there is no "here", so they
     // don't write. Setting a value outright (drag, typing, Home/End) still works.
     this.held = false;
+    this.heldText = "Not set";
     this.fill = h("div", { class: "fill" });
     this.thumb = h("div", { class: "thumb" });
     this.el = h("div", {
@@ -181,8 +187,8 @@ export class Slider {
         const pos = dbToPos(this.db);
         const thumbX = r.left + pos * r.width;
         const g = newGesture();
-        if (e.altKey || e.ctrlKey) {        // reset to unity
-          this.commit(0, g);
+        if (e.altKey || e.ctrlKey) {        // reset to unity (clamped to ceiling)
+          this.commit(Math.min(0, this.max), g, true);
           this.onEnd && this.onEnd(g);
           return null;
         }
@@ -196,12 +202,12 @@ export class Slider {
           startPos = dbToPos(target);
         }
         this.dragging = true;
-        return { g, w: r.width, startPos };
+        return { g, w: r.width, pos: startPos };
       },
-      move: (e, ctx, dx) => {
+      move: (e, ctx, sx) => {
         const fine = e.shiftKey ? 0.25 : 1;
-        const p = clamp(ctx.startPos + (dx * fine) / ctx.w, 0, dbToPos(this.max));
-        const db = posToDb(p);
+        ctx.pos = clamp(ctx.pos + (sx * fine) / ctx.w, 0, dbToPos(this.max));
+        const db = posToDb(ctx.pos);
         this.commit(db === null ? null : Math.round(db * 10) / 10, ctx.g);
       },
       end: (e, ctx) => {
@@ -231,14 +237,14 @@ export class Slider {
       const d = wheelDelta(e);
       const cur = this.db === null ? (d > 0 ? -64 : null) : this.db;
       if (cur === null) return;
-      const v = cur + d < -70 ? null : Math.min(this.max, cur + d);
+      const v = d < 0 && cur + d < -70 ? null : Math.min(this.max, cur + d);
       this.commit(v === null ? null : Math.round(v * 10) / 10, this.burst.id(), true);
     }, { passive: false });
     this.thumb.addEventListener("dblclick", () => this.edit());
     this.set(db, false);
   }
-  edit() {
-    inlineEdit(this.thumb, {
+  edit(anchor = this.thumb) {
+    inlineEdit(anchor, {
       value: this.db === null ? "-inf" : this.db.toFixed(1),
       onCommit: (t) => {
         const v = parseDb(t);
@@ -263,10 +269,15 @@ export class Slider {
   }
   aria() {
     this.el.setAttribute("aria-valuenow", dbToPos(this.db).toFixed(3));
-    this.el.setAttribute("aria-valuetext", this.format(this.db));
+    this.el.setAttribute("aria-valuetext", this.held && !this.dragging ? this.heldText : this.format(this.db));
   }
   setMax(max) { this.max = max; }
-  setHeld(held) { this.held = !!held; this.el.classList.toggle("held", this.held); }
+  setHeld(held, text) {
+    this.held = !!held;
+    if (text) this.heldText = text;
+    this.el.classList.toggle("held", this.held);
+    this.aria();
+  }
   nudgeHeld() { this.onHeld && this.onHeld(); }
   attachMeter({ channels, offset }) {
     this.cover = h("div", { class: "cover" });
@@ -294,7 +305,7 @@ export class Slider {
 export class VFader {
   constructor({ db = null, height = 260, label, page = 6, max = MAX_DB, onInput, onEnd, onHeld }) {
     this.db = db; this.h = height; this.page = page; this.max = max; this.onInput = onInput; this.onEnd = onEnd;
-    this.onHeld = onHeld; this.held = false;    // see Slider
+    this.onHeld = onHeld; this.held = false; this.heldText = "Not set";    // see Slider
     this.cap = h("div", { class: "cap" });
     const ticks = [MAX_DB, 0, -12, -24, -40, -60].map((d) =>
       h("div", { class: "tick" + (d === 0 ? " unity" : ""), style: { top: (1 - dbToPos(d)) * height + "px" } }));
@@ -311,7 +322,7 @@ export class VFader {
         const pos = dbToPos(this.db);
         const capY = r.top + (1 - pos) * height;
         const g = newGesture();
-        if (e.altKey || e.ctrlKey) { this.commit(0, g, true); this.onEnd && this.onEnd(g); return null; }
+        if (e.altKey || e.ctrlKey) { this.commit(Math.min(0, this.max), g, true); this.onEnd && this.onEnd(g); return null; }
         let startPos = pos;
         if (Math.abs(e.clientY - capY) > 16) {
           if (this.held) { this.nudgeHeld(); return null; }
@@ -322,12 +333,12 @@ export class VFader {
           startPos = dbToPos(t);
         }
         this.dragging = true;
-        return { g, startPos };
+        return { g, pos: startPos };
       },
-      move: (e, ctx, dx, dy) => {
+      move: (e, ctx, sx, sy) => {
         const fine = e.shiftKey ? 0.25 : 1;
-        const p = clamp(ctx.startPos - (dy * fine) / height, 0, dbToPos(this.max));
-        const v = posToDb(p);
+        ctx.pos = clamp(ctx.pos - (sy * fine) / height, 0, dbToPos(this.max));
+        const v = posToDb(ctx.pos);
         this.commit(v === null ? null : Math.round(v * 10) / 10, ctx.g);
       },
       end: (e, ctx) => { this.dragging = false; this.onEnd && this.onEnd(ctx.g); },
@@ -341,7 +352,8 @@ export class VFader {
       else if (e.key === "PageUp") v = cur === null ? -40 : Math.min(this.max, cur + this.page);
       else if (e.key === "PageDown") v = cur === null ? null : cur - this.page < -64 ? null : cur - this.page;
       else if (e.key === "Home") v = null;
-      else if (e.key === "End") v = 0;
+      else if (e.key === "End") v = Math.min(0, this.max);
+      else if (e.key === "Enter") { this.edit(); e.preventDefault(); return; }
       else return;
       e.preventDefault();
       if (this.held && e.key !== "Home" && e.key !== "End") { this.nudgeHeld(); return; }
@@ -353,10 +365,23 @@ export class VFader {
       const d = wheelDelta(e);
       const cur = this.db === null ? (d > 0 ? -64 : null) : this.db;
       if (cur === null) return;
-      const v = cur + d < -70 ? null : Math.min(this.max, cur + d);
+      const v = d < 0 && cur + d < -70 ? null : Math.min(this.max, cur + d);
       this.commit(v === null ? null : Math.round(v * 10) / 10, this.burst.id(), true);
     }, { passive: false });
+    this.cap.addEventListener("dblclick", () => this.edit());
     this.set(db, false);
+  }
+  edit(anchor = this.cap) {
+    inlineEdit(anchor, {
+      value: this.db === null ? "-inf" : this.db.toFixed(1),
+      onCommit: (t) => {
+        const v = parseDb(t);
+        if (v === undefined) return;
+        const g = newGesture();
+        this.commit(v === null ? null : clamp(v, -80, this.max), g, true);
+        this.onEnd && this.onEnd(g);
+      },
+    });
   }
   commit(db, g, animate = false) {
     this.db = db;
@@ -370,11 +395,17 @@ export class VFader {
     this.spring.set(dbToPos(db), animate);
     this.aria();
   }
-  setHeld(held) { this.held = !!held; this.el.classList.toggle("held", this.held); }
+  setMax(max) { this.max = max; }
+  setHeld(held, text) {
+    this.held = !!held;
+    if (text) this.heldText = text;
+    this.el.classList.toggle("held", this.held);
+    this.aria();
+  }
   nudgeHeld() { this.onHeld && this.onHeld(); }
   aria() {
     this.el.setAttribute("aria-valuenow", dbToPos(this.db).toFixed(3));
-    this.el.setAttribute("aria-valuetext", fmtDb(this.db));
+    this.el.setAttribute("aria-valuetext", this.held && !this.dragging ? this.heldText : fmtDb(this.db));
   }
 }
 
@@ -469,12 +500,12 @@ export class Dial {
     this.dragging = false;
 
     drag(this.el, {
-      start: () => { this.dragging = true; return { g: newGesture(), v0: this.value, acc: 0 }; },
-      move: (e, ctx, dx, dy) => {
+      start: () => { this.dragging = true; return { g: newGesture(), raw: this.value }; },
+      move: (e, ctx, sx, sy) => {
         const fine = e.shiftKey ? 0.25 : 1;
         const range = this.max - this.min;
-        const raw = ctx.v0 + ((dx - dy) * fine * range) / 300;
-        const v = clamp(Math.round(raw / this.step) * this.step, this.min, this.max);
+        ctx.raw = clamp(ctx.raw + ((sx - sy) * fine * range) / 300, this.min, this.max);
+        const v = clamp(Math.round(ctx.raw / this.step) * this.step, this.min, this.max);
         if (v !== this.value) this.commit(v, ctx.g, false);
       },
       end: (e, ctx) => { this.dragging = false; this.onEnd && this.onEnd(ctx.g); },
@@ -553,8 +584,11 @@ export class Dial {
         b.step(lvl, dt, now);
         const p = meterPos(b.disp);
         const hp = meterPos(b.hold);
-        for (const led of this.leds) {
-          const lit = led.pos <= p + 1e-6 || (hp > 0.03 && Math.abs(led.pos - hp) < 0.5 / this.leds.length + 1e-6 && led.pos <= hp + 1e-6);
+        const n = this.leds.length;
+        const holdIdx = hp > 0.03 ? clamp(Math.round(hp * n) - 1, 0, n - 1) : -1;
+        for (let i = 0; i < n; i++) {
+          const led = this.leds[i];
+          const lit = led.pos <= p + 1e-6 || i === holdIdx;
           const st = lit ? led.zone : "off";
           if (st !== led.state) {
             led.state = st;
@@ -585,11 +619,11 @@ export class Pan {
     this.burst = new Burst((g) => this.onEnd && this.onEnd(g));
     this.dragging = false;
     drag(this.el, {
-      start: () => { this.dragging = true; return { g: newGesture(), v0: this.value }; },
-      move: (e, ctx, dx, dy) => {
+      start: () => { this.dragging = true; return { g: newGesture(), raw: this.value }; },
+      move: (e, ctx, sx, sy) => {
         const fine = e.shiftKey ? 0.25 : 1;
-        let v = clamp(ctx.v0 + ((dx - dy) * fine) / 110, -1, 1);
-        if (Math.abs(v) < 0.025) v = 0;           // gentle detent at centre
+        ctx.raw = clamp(ctx.raw + ((sx - sy) * fine) / 110, -1, 1);
+        const v = Math.abs(ctx.raw) < 0.025 ? 0 : ctx.raw;           // gentle detent at centre
         this.commit(Math.round(v * 100) / 100, ctx.g);
       },
       end: (e, ctx) => { this.dragging = false; this.onEnd && this.onEnd(ctx.g); },

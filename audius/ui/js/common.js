@@ -1,5 +1,5 @@
 // Toolbar pieces shared by pages: DIM, undo/redo and scenes.
-import { h, ico, menu, popover, closePopover, toast, inlineEdit } from "./ui.js";
+import { h, ico, menu, popover, closePopover, isPopoverOpen, toast, inlineEdit } from "./ui.js";
 import { state, subscribe } from "./store.js";
 import { call, send } from "./bridge.js";
 import { fmtDb } from "./dsp.js";
@@ -58,8 +58,11 @@ const when = (ts) => {
 };
 
 export function scenesButton() {
-  const btn = h("button", { class: "btn", "aria-haspopup": "dialog", title: "Save and recall mixes" }, ico("scenes"), h("span", {}, "Scenes"));
-  btn.addEventListener("click", () => openScenes(btn));
+  const btn = h("button", { class: "btn", "aria-haspopup": "dialog", "aria-expanded": "false", title: "Save and recall mixes" }, ico("scenes"), h("span", {}, "Scenes"));
+  btn.addEventListener("click", () => {
+    if (isPopoverOpen(btn)) { closePopover(); return; }
+    openScenes(btn);
+  });
   return btn;
 }
 
@@ -90,10 +93,10 @@ function openScenes(anchor) {
   }
   const name = h("input", { class: "field", type: "text", placeholder: "Name this mix", "aria-label": "Scene name" });
   const save = async () => {
-    const n = name.value.trim();
+    const n = name.value.trim().slice(0, 40);
     closePopover();
-    await call("scene_save", { name: n });
-    toast(`Saved “${n || "Scene " + (scenes.length + 1)}”`);
+    const res = await call("scene_save", { name: n });
+    if (res && !res.error) toast(`Saved “${n || "Scene " + (scenes.length + 1)}”`);
   };
   name.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
   box.append(h("div", { class: "menu-label" }, "Scenes"), list, h("div", { class: "menu-sep" }),
