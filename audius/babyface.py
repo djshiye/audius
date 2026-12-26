@@ -46,8 +46,10 @@ def raw_to_db(raw):
 
 
 def db_to_raw(db):
-    if db is None or db == -math.inf or db < -120:
+    if db is None or db == -math.inf or (isinstance(db, float) and math.isnan(db)) or db < -120:
         return 0
+    if db == math.inf:
+        return MAX_RAW
     return max(0, min(MAX_RAW, int(round(UNITY * 10 ** (db / 20)))))
 
 
@@ -133,7 +135,7 @@ class Ramp:
         return t >= self.t0 + self.duration
 
     def value_at(self, t):
-        if self.duration <= 0 or self.done(t):
+        if self.start == self.end or self.duration <= 0 or self.done(t):
             return self.end
         x = max(0.0, (t - self.t0) / self.duration)
         if self.linear:
@@ -193,7 +195,8 @@ class Writer(threading.Thread):
 
     def busy(self, name):
         with self._cv:
-            return name in self._pending or name in self._ramps or name in self._busy
+            return (name in self._pending or name in self._ramps or name in self._busy
+                    or any(n == name for n, _ in self._sequence))
 
     def idle(self):
         with self._cv:
@@ -228,6 +231,7 @@ class Writer(threading.Thread):
                             del self._ramps[name]
                     self._busy = frozenset(n for n, _ in batch)
                     ramping = bool(self._ramps)
+                written = {}
                 for name, value in batch:
                     # No de-duplication here: the driver already skips unchanged values,
                     # and our idea of "unchanged" may be stale after an external edit.
@@ -235,16 +239,17 @@ class Writer(threading.Thread):
                         value = even(value)
                     try:
                         ctl.write(self._controls[name], value)
-                        self._last[name] = value
+                        written[name] = value
                     except alsa.DeviceGone as e:
                         self._on_gone(e)
                         return
                     except (alsa.AlsaError, ValueError, KeyError) as e:
                         log.warning("write %s=%s failed: %s", name, value, e)
                 with self._cv:
+                    self._last.update(written)
                     self._busy = frozenset()
-                if ramping:
-                    time.sleep(self.STEP)
+                    if ramping and not (self._pending or self._sequence or self._stopped):
+                        self._cv.wait(self.STEP)
         finally:
             ctl.close()
 
@@ -302,18 +307,21 @@ class Babyface(Device):
         self.card_index, self.card_id = found
         self.serial = self.card_id.removeprefix("Pro")
         self._ctl = alsa.Ctl(self.card_index)
-        self.controls = self._ctl.controls()
-        missing = [n for n in EXPECTED_CTLS if n not in self.controls]
-        if missing:
+        try:
+            self.controls = self._ctl.controls()
+            missing = [n for n in EXPECTED_CTLS if n not in self.controls]
+            if missing:
+                raise alsa.AlsaError(2, f"unexpected control set (missing {missing[:3]}…); is this kernel's "
+                                        "Babyface Pro mixer quirk present?")
+            self.values = {}
+            for n, c in self.controls.items():
+                v, bad = normalize(n, self._ctl.read(c))
+                self.values[n] = v
+                if bad:
+                    self.poisoned.add(n)
+        except Exception:
             self._ctl.close()
-            raise alsa.AlsaError(2, f"unexpected control set (missing {missing[:3]}…); is this kernel's "
-                                    "Babyface Pro mixer quirk present?")
-        self.values = {}
-        for n, c in self.controls.items():
-            v, bad = normalize(n, self._ctl.read(c))
-            self.values[n] = v
-            if bad:
-                self.poisoned.add(n)
+            raise
         if self.poisoned:
             log.warning("%d crosspoint(s) locked by the driver bug, left alone (docs/KERNEL-BUG.md): %s",
                         len(self.poisoned), ", ".join(sorted(self.poisoned)))
@@ -377,6 +385,7 @@ class Babyface(Device):
             self._on_events)
 
     def _on_events(self, fd, condition):
+        from gi.repository import GLib
         try:
             numids = self._ctl.pending_events()
             changed = {}
@@ -402,6 +411,10 @@ class Babyface(Device):
             return True
         if changed and self.on_change:
             self.on_change(changed)
+        if condition & (GLib.IOCondition.HUP | GLib.IOCondition.ERR):
+            self._watch_id = None
+            self._mark_gone()
+            return False
         return True
 
     def _writer_gone(self, err):
@@ -454,9 +467,13 @@ class DemoDevice(Device):
         self.resent = []
 
     def set(self, name, value):
+        if name in self.poisoned:
+            return
         self.values[name] = even(value) if name in EVEN_ONLY else int(value)
 
     def ramp(self, name, value, duration, start=None):
+        if name in self.poisoned:
+            return
         value = even(value) if name in EVEN_ONLY else int(value)
         self.ramps.append((name, start, value, duration))
         self.values[name] = value

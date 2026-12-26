@@ -14,6 +14,7 @@ uninstall() {
   rm -f "$BIN/audius" "$DATA/applications/$APP_ID.desktop" "$DATA/metainfo/$APP_ID.metainfo.xml" \
         "$DATA/icons/hicolor/scalable/apps/$APP_ID.svg" "$DATA/icons/hicolor/symbolic/apps/$APP_ID-symbolic.svg"
   update-desktop-database -q "$DATA/applications" 2>/dev/null || true
+  gtk-update-icon-cache -q -t -f "$DATA/icons/hicolor" 2>/dev/null || true
   echo "Audius removed. Your settings stay in ~/.config/audius."
 }
 

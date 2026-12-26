@@ -178,7 +178,10 @@ class App(Adw.Application):
         self.win = None
         self.web = None
         self.page = args.page or self.cfg["ui"].get("page", "overview")
+        if self.page not in {p[0] for p in PAGES}:
+            self.page = "overview"
         self.ready = False
+        self._iface_settings = None
         self._levels = {}
         self._levels_dirty = False
         self._meter_inflight = False
@@ -191,7 +194,7 @@ class App(Adw.Application):
         else:
             self.meters = meters.Meters(self._on_levels)
             self.meters.discover = lambda: pipewire.find_nodes(self.dev.card_index) if self.dev else None
-            self.meters.on_channels = lambda chs: self.push({"meters": {"channels": chs, "enabled": True}})
+            self.meters.on_channels = self._on_meter_channels
 
     # ------------------------------------------------------------------ lifecycle
     def do_startup(self):
@@ -206,6 +209,8 @@ class App(Adw.Application):
             sm.set_color_scheme(Adw.ColorScheme.FORCE_DARK)
         sm.connect("notify::dark", lambda *_: self.push({"platform": self.platform()}))
         sm.connect("notify::accent-color", lambda *_: self.push({"platform": self.platform()}))
+        Gtk.Settings.get_default().connect("notify::gtk-enable-animations",
+                                           lambda *_: self.push({"platform": self.platform()}))
         for name, accels, cb in (("quit", ["<Control>q"], lambda *_: self.quit()),):
             a = Gio.SimpleAction.new(name, None)
             a.connect("activate", cb)
@@ -234,7 +239,8 @@ class App(Adw.Application):
 
     def do_shutdown(self):
         self.meters.stop()
-        self.cfg["ui"]["page"] = self.page
+        if not self.args.page:
+            self.cfg["ui"]["page"] = self.page
         if self.win and not self.args.screenshot:
             self.win.remember_geometry()      # also on Ctrl+Q, which skips close-request
         if not self.args.screenshot:
@@ -286,6 +292,8 @@ class App(Adw.Application):
     def _on_gone(self):
         log.info("Babyface disconnected")
         self.meters.stop()
+        self._levels.clear()
+        self._levels_dirty = False
         try:
             self.dev.close()
         except Exception:  # noqa: BLE001
@@ -337,17 +345,26 @@ class App(Adw.Application):
                 return False
         return True
 
+    def _on_meter_channels(self, chs):
+        self.push({"meters": {"channels": chs, "enabled": self.cfg["prefs"].get("meters", True)}})
+        if self.meters.running and self._meter_source is None:
+            self._meter_source = GLib.timeout_add(33, self._flush_levels)
+
     def update_meters(self):
         want = self.meters_wanted()
         if want and not self.meters.running:
             nodes = {} if self.args.demo else pipewire.find_nodes(self.dev.card_index)
             self.meters.start(nodes)
             self.push({"meters": {"channels": self.meters.channels, "enabled": True}})
-            if self._meter_source is None:
+            if self.meters.running and self._meter_source is None:
                 self._meter_source = GLib.timeout_add(33, self._flush_levels)
-        elif not want and self.meters.running:
+        elif not want:
+            was_running = self.meters.running
             self.meters.stop()
-            self.push({"meters": {"channels": [], "enabled": False}})
+            self._levels.clear()
+            self._levels_dirty = False
+            if was_running or not self.cfg["prefs"].get("meters", True):
+                self.push({"meters": {"channels": [], "enabled": self.cfg["prefs"].get("meters", True)}})
 
     def _on_levels(self, levels):
         self._levels.update(levels)
@@ -395,10 +412,13 @@ class App(Adw.Application):
             web.connect("context-menu", lambda *_: True)
         web.connect("decide-policy", self._decide_policy)
         try:
-            iface = Gio.Settings.new("org.gnome.desktop.interface")
-            web.set_zoom_level(max(0.75, min(2.0, iface.get_double("text-scaling-factor"))))
-            iface.connect("changed::text-scaling-factor",
-                          lambda st, k: web.set_zoom_level(max(0.75, min(2.0, st.get_double(k)))))
+            source = Gio.SettingsSchemaSource.get_default()
+            if source and source.lookup("org.gnome.desktop.interface", True):
+                iface = Gio.Settings.new("org.gnome.desktop.interface")
+                self._iface_settings = iface
+                web.set_zoom_level(max(0.75, min(2.0, iface.get_double("text-scaling-factor"))))
+                iface.connect("changed::text-scaling-factor",
+                              lambda st, k: web.set_zoom_level(max(0.75, min(2.0, st.get_double(k)))))
         except GLib.Error:
             pass
         web.load_uri("audius://app/index.html")
@@ -429,10 +449,10 @@ class App(Adw.Application):
         return False
 
     def push(self, patch):
-        if not self.web:
-            return
         if not self.ready:
             self._queue.append(patch)
+            return
+        if not self.web:
             return
         self.web.evaluate_javascript(f"window.audius&&audius.receive({json.dumps(patch)})", -1,
                                      None, None, None, None, None)
@@ -474,7 +494,9 @@ class App(Adw.Application):
         if page not in {p[0] for p in PAGES}:
             return
         self.page = page
-        self.cfg["ui"]["page"] = page
+        if not self.args.page:
+            self.cfg["ui"]["page"] = page
+            self.cfg.changed()
         if from_native:
             self.push({"page": page})
         elif self.win:

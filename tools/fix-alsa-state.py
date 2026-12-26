@@ -13,20 +13,21 @@ import sys
 import time
 from pathlib import Path
 
-STATE = Path("/var/lib/alsa/asound.state")
+_tree = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_tree) if (_tree / "audius" / "bootstate.py").is_file() else "/usr/share/audius")
+from audius import bootstate  # noqa: E402
+
+STATE = bootstate.STATE
 CROSSPOINT = re.compile(r"^(Mic|Line|PCM)-\w+-\w+ Playback Volume$")
+PATTERN = re.compile(r"(\tcontrol\.\d+ \{\n\t\tiface MIXER\n\t\tname '([^']+)'\n(\t\tindex \d+\n)?\t\tvalue )(\d+)")
 
 
 def main():
     path = Path(sys.argv[1]) if len(sys.argv) > 1 else STATE
     text = path.read_text()
-    m = re.search(r"^state\.Pro\d+ \{$", text, re.M)
-    if not m:
+    blocks = list(bootstate.babyface_blocks(text))
+    if not blocks:
         sys.exit("No Babyface Pro card in " + str(path))
-    start = m.start()
-    end = text.find("\n}\n", start)
-    end = len(text) if end < 0 else end
-    block = text[start:end]
     changed = []
 
     def fix(match):
@@ -36,14 +37,18 @@ def main():
             return f"{match.group(1)}{value - 1}"
         return match.group(0)
 
-    pattern = re.compile(r"(\tcontrol\.\d+ \{\n\t\tiface MIXER\n\t\tname '([^']+)'\n(\t\tindex \d+\n)?\t\tvalue )(\d+)")
-    new_block = pattern.sub(fix, block)
+    out, last = [], 0
+    for start, end in blocks:
+        out.append(text[last:start])
+        out.append(PATTERN.sub(fix, text[start:end]))
+        last = end
+    out.append(text[last:])
     if not changed:
         print("Nothing to fix: every saved crosspoint is already even.")
         return
     backup = path.with_name(path.name + time.strftime(".audius-%Y%m%d-%H%M%S"))
     shutil.copy2(path, backup)
-    path.write_text(text[:start] + new_block + text[end:])
+    bootstate.write_atomically(path, "".join(out))
     print(f"Backed up to {backup}")
     print("\n".join(changed))
     print("Now reboot (or replug the Babyface, then `sudo systemctl start alsa-state`).")

@@ -30,6 +30,7 @@ class Meters:
         self._pipelines = []
         self._restart_id = None
         self._nodes = None
+        self._retries = 0
         self.channels = []
         self.discover = None            # callable returning fresh nodes (profiles can change)
         self.on_channels = None         # callback(list) when the metered channels change
@@ -39,11 +40,13 @@ class Meters:
         return bool(self._pipelines)
 
     def start(self, nodes):
+        retries = self._retries
         self.stop()
         self._nodes = nodes
+        self._retries = retries
         self.channels = []
         for kind, role in (("source", "in"), ("sink", "pb")):
-            node = nodes.get(kind)
+            node = nodes.get(kind) if nodes else None
             if not node or not node.get("name"):
                 continue
             n = int(node["channels"])
@@ -53,7 +56,8 @@ class Meters:
                      "node.dont-reconnect=true"]
             if role == "pb":
                 props += ["stream.capture.sink=true", "node.passive=true"]
-            desc = (f'pipewiresrc target-object="{node["name"]}" client-name=Audius '
+            target = str(node["name"]).replace("\\", "\\\\").replace('"', '\\"')
+            desc = (f'pipewiresrc target-object="{target}" client-name=Audius '
                     f'stream-properties="props,{",".join(props)}" '
                     f"! audio/x-raw,channels={n} ! audioconvert ! audio/x-raw,format=F32LE "
                     f"! level interval={INTERVAL_NS} post-messages=true ! fakesink sync=false async=false")
@@ -67,10 +71,16 @@ class Meters:
             bus.connect("message", self._on_message, names)
             if p.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
                 log.warning("meter pipeline for %s failed to start", node["name"])
+                bus.remove_signal_watch()
                 p.set_state(Gst.State.NULL)
                 continue
             self._pipelines.append(p)
             self.channels += names
+        if self._pipelines:
+            self._retries = 0
+        elif self.discover and self._retries < 6 and self._restart_id is None:
+            self._retries += 1
+            self._restart_id = GLib.timeout_add_seconds(3, self._restart)
 
     def stop(self):
         if self._restart_id:
@@ -80,6 +90,9 @@ class Meters:
             p.get_bus().remove_signal_watch()
             p.set_state(Gst.State.NULL)
         self._pipelines = []
+        self._nodes = None
+        self._retries = 0
+        self.channels = []
 
     def _on_message(self, bus, msg, names):
         t = msg.type
@@ -88,24 +101,31 @@ class Meters:
             if s is None or s.get_name() != "level":
                 return
             peaks, rms = s.get_value("peak"), s.get_value("rms")
+            if not peaks or not rms:
+                return
             out = {}
             for i, name in enumerate(names):
-                if i < len(peaks):
+                if i < len(peaks) and i < len(rms):
                     out[name] = (max(FLOOR, _finite(peaks[i])), max(FLOOR, _finite(rms[i])))
-            self.on_levels(out)
+            if out:
+                self.on_levels(out)
         elif t in (Gst.MessageType.ERROR, Gst.MessageType.EOS):
             if t == Gst.MessageType.ERROR:
                 err, _ = msg.parse_error()
                 log.info("meter stream ended: %s", err.message)
-            if self._restart_id is None and self._nodes:
+            if self._restart_id is None and self._nodes is not None:
                 self._restart_id = GLib.timeout_add_seconds(3, self._restart)
 
     def _restart(self):
         self._restart_id = None
-        if self._nodes:
+        if self._nodes is not None:
             nodes = self.discover() if self.discover else self._nodes
-            self.start(nodes or self._nodes)
-            self.on_channels and self.on_channels(self.channels)
+            if nodes and any(nodes.values()):
+                self.start(nodes)
+            else:
+                self.start(self._nodes)
+            if self.on_channels:
+                self.on_channels(self.channels)
         return False
 
 

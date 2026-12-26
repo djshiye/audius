@@ -116,7 +116,7 @@ def find_card(usb_id):
     for path in sorted(glob.glob("/proc/asound/card[0-9]*/usbid")):
         try:
             with open(path) as f:
-                if f.read().strip().lower() != usb_id:
+                if f.read().strip().lower() != usb_id.lower():
                     continue
             card_dir = os.path.dirname(path)
             index = int(card_dir.rsplit("card", 1)[1])
@@ -185,9 +185,9 @@ class Ctl:
                 max_ = _info_max(info) if t == TYPE_INTEGER else (1 if t == TYPE_BOOLEAN else len(items) - 1)
                 name = _info_name(info).decode()
                 out[name] = Control(numid, name, t, _info_count(info), min_, max_, items)
-            _list_free_space(lst)
             return out
         finally:
+            _list_free_space(lst)
             _list_free(lst)
             _info_free(info)
 
@@ -226,7 +226,10 @@ class Ctl:
         if _ctl_pfd_count(self._h) < 1:
             raise AlsaError(errno.EINVAL, "no poll descriptor")
         pfd = _PollFd()
-        _ctl_pfds(self._h, byref(pfd), 1)
+        if _check(_ctl_pfds(self._h, byref(pfd), 1), "poll descriptors") < 1:
+            raise AlsaError(errno.EINVAL, "no poll descriptor")
+        if self._ev:
+            _ev_free(self._ev)
         self._ev = c_void_p()
         _ev_malloc(byref(self._ev))
         return pfd.fd
@@ -236,6 +239,8 @@ class Ctl:
         changed = set()
         while True:
             rc = _ctl_read(self._h, self._ev)
+            if rc == -errno.EINTR:
+                continue
             if rc == 0 or rc == -errno.EAGAIN:
                 return changed
             _check(rc, "read event")
