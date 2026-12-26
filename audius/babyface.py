@@ -150,6 +150,7 @@ class Writer(threading.Thread):
     """Applies writes off the UI thread. Writes to one control coalesce (only the
     newest value is sent) and ramps step every few milliseconds."""
     STEP = 0.006
+    FINISH_TIMEOUT = 3.0    # s to let running fades end when closing (the longest, MIC_FADE, takes 2)
 
     def __init__(self, open_ctl, controls, initial, on_gone):
         super().__init__(daemon=True, name="audius-writer")
@@ -202,9 +203,16 @@ class Writer(threading.Thread):
         with self._cv:
             return not (self._pending or self._ramps or self._sequence or self._busy)
 
-    def stop(self):
+    def stop(self, finish=True):
+        """End the thread once queued writes and running fades are done, at their own pace: a fade
+        cut short leaves the output partway, and jumping to its end could be loud. finish=False
+        drops them (the card is gone)."""
         with self._cv:
             self._stopped = True
+            if not finish:
+                self._pending.clear()
+                self._ramps.clear()
+                self._sequence.clear()
             self._cv.notify()
 
     def run(self):
@@ -218,8 +226,8 @@ class Writer(threading.Thread):
                 with self._cv:
                     while not (self._pending or self._ramps or self._sequence or self._stopped):
                         self._cv.wait()
-                    if self._stopped:
-                        return
+                    if not (self._pending or self._ramps or self._sequence):
+                        return      # stopped, and nothing left to finish
                     now = time.monotonic()
                     batch = list(self._sequence)
                     self._sequence.clear()
@@ -248,7 +256,7 @@ class Writer(threading.Thread):
                 with self._cv:
                     self._last.update(written)
                     self._busy = frozenset()
-                    if ramping and not (self._pending or self._sequence or self._stopped):
+                    if ramping and not (self._pending or self._sequence):
                         self._cv.wait(self.STEP)
         finally:
             ctl.close()
@@ -284,6 +292,10 @@ class Device:
         raise NotImplementedError
 
     def busy(self, name):
+        return False
+
+    def writing(self):
+        """Whether writes or fades are still on their way to the device."""
         return False
 
     def watch(self):
@@ -377,6 +389,9 @@ class Babyface(Device):
     def busy(self, name):
         return self._writer.busy(name)
 
+    def writing(self):
+        return self._writer.is_alive() and not self._writer.idle()
+
     def watch(self):
         from gi.repository import GLib
         fd = self._ctl.subscribe()
@@ -447,8 +462,8 @@ class Babyface(Device):
             from gi.repository import GLib
             GLib.source_remove(self._watch_id)
             self._watch_id = None
-        self._writer.stop()
-        self._writer.join(timeout=1.0)
+        self._writer.stop(finish=not self._gone)
+        self._writer.join(timeout=Writer.FINISH_TIMEOUT)
         self._ctl.close()
 
 

@@ -92,7 +92,7 @@ class Window(Adw.ApplicationWindow):
         if size:
             self.set_default_size(*size)
         else:
-            self.set_default_size(int(w.get("width", 1240)), int(w.get("height", 860)))
+            self.set_default_size(int(w.get("width") or 1240), int(w.get("height") or 860))
             if w.get("maximized"):
                 self.maximize()
         self.set_size_request(560, 560)   # below this the title bar can't fit the page switcher and window controls
@@ -161,8 +161,8 @@ class Window(Adw.ApplicationWindow):
             w["width"], w["height"] = self.get_width(), self.get_height()
 
     def _on_close(self, *_):
-        self.remember_geometry()
-        return False
+        self.app.finish_and_quit()
+        return True
 
 
 class App(Adw.Application):
@@ -176,6 +176,7 @@ class App(Adw.Application):
                           autosave=not args.screenshot)
         self.dev = None
         self.mixer = None
+        self._quit_id = None
         self.win = None
         self.web = None
         self.page = args.page or self.cfg["ui"].get("page", "overview")
@@ -213,7 +214,7 @@ class App(Adw.Application):
         sm.connect("notify::accent-color", lambda *_: self.push({"platform": self.platform()}))
         Gtk.Settings.get_default().connect("notify::gtk-enable-animations",
                                            lambda *_: self.push({"platform": self.platform()}))
-        for name, accels, cb in (("quit", ["<Control>q"], lambda *_: self.quit()),):
+        for name, accels, cb in (("quit", ["<Control>q"], lambda *_: self.finish_and_quit()),):
             a = Gio.SimpleAction.new(name, None)
             a.connect("activate", cb)
             self.add_action(a)
@@ -225,6 +226,9 @@ class App(Adw.Application):
 
     def do_activate(self):
         if self.win:
+            if self._quit_id:       # opened again while the last fade was finishing: stay
+                GLib.source_remove(self._quit_id)
+                self._quit_id = None
             self.win.present()
             return
         self.connect_device()
@@ -239,12 +243,33 @@ class App(Adw.Application):
         if self.args.screenshot:
             GLib.timeout_add(15000, lambda: (log.error("screenshot timed out"), self.quit()))
 
+    def finish_and_quit(self):
+        """Close the window now, and quit once running fades are done. The app keeps running until
+        then, so opening Audius again in the meantime brings the window back."""
+        if self._quit_id:
+            return
+        if self.win and self.win.get_visible():
+            self.win.remember_geometry()
+            self.win.set_visible(False)
+        deadline = time.monotonic() + babyface.Writer.FINISH_TIMEOUT
+
+        def check():
+            if self.dev and self.dev.writing() and time.monotonic() < deadline:
+                return True
+            self._quit_id = None
+            self.quit()
+            return False
+
+        if check():
+            self._quit_id = GLib.timeout_add(30, check)
+
     def do_shutdown(self):
         self.meters.stop()
         if not self.args.page:
             self.cfg["ui"]["page"] = self.page
-        if self.win and not self.args.screenshot:
-            self.win.remember_geometry()      # also on Ctrl+Q, which skips close-request
+        if self.win and self.win.get_visible() and not self.args.screenshot:
+            self.win.remember_geometry()      # quit from outside, such as logging out
+            self.win.set_visible(False)       # closing the device below may wait for a fade
         if not self.args.screenshot:
             self.cfg.flush()
             self.cfg.save()
@@ -270,8 +295,7 @@ class App(Adw.Application):
         self.mixer = Mixer(self.dev, self.cfg)
         self.mixer.listener = self.push
         self.mixer.toast = lambda text: self.push({"toast": {"text": text}})
-        if not self.args.demo:
-            self._boot_state_notice()
+        self._boot_state_notice()
         self.dev.on_gone = self._on_gone
         self.dev.watch()
         self._rate = self.dev.stream_rate()
@@ -282,7 +306,10 @@ class App(Adw.Application):
 
     def _boot_state_notice(self):
         """Once: the saved sound state would pull an output to an old level at the next boot
-        (an Audius before 1.1.1 set a volume; see audius/bootstate.py)."""
+        (an Audius before 1.1.1 set a volume; see audius/bootstate.py). Waits for the page: on a
+        normal start the device connects first, and _after_ready calls this again."""
+        if self.args.demo or not self.ready or not self.mixer:
+            return
         if self.cfg["notices"].get("boot_volumes"):
             return
         text = bootstate.notice()
@@ -638,6 +665,7 @@ class App(Adw.Application):
         for patch in self._queue:
             self.push(patch)
         self._queue.clear()
+        self._boot_state_notice()
         self.update_meters()
         return False
 
