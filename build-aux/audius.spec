@@ -24,6 +24,8 @@ BuildRequires:  appstream
 BuildRequires:  alsa-lib
 
 Requires:       python3-gobject
+# GTK's Python bindings need its cairo-1.0 typelib; Fedora 44 stopped pulling it in on its own.
+Requires:       gobject-introspection
 Requires:       gtk4
 Requires:       libadwaita >= 1.6
 Requires:       webkitgtk6.0
