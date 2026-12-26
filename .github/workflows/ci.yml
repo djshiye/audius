@@ -105,9 +105,27 @@ jobs:
           path: out/*.rpm
           if-no-files-found: error
 
+  # Before anything is published: does the package bring everything the app needs?
+  # Its own clean container, because the build container has extra packages.
+  preflight:
+    name: Install and start in a clean Fedora
+    needs: build
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:44
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: audius-rpms
+          path: new
+      - name: Install the package and import the app
+        run: |
+          dnf install -y ./new/*.noarch.rpm
+          /usr/bin/python3 -sP -c 'import sys; sys.path.insert(0, "/usr/share/audius"); import audius.app; print(audius.__version__)'
+
   publish:
     name: Sign and assemble repository
-    needs: build
+    needs: [build, preflight]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     container:
