@@ -90,6 +90,7 @@ class Mixer:
             for out in bf.OUTPUTS:
                 self._send_index[bf.send_ctl(src, out)] = (src, out)
         self._out_of = {ch: pair[0] for pair in bf.OUTPUT_PAIRS for ch in pair}
+        self._vol_index = {bf.volume_ctl(ch): pair[0] for pair in bf.OUTPUT_PAIRS for ch in pair}
         device.on_change = self.on_device_change
 
     # ------------------------------------------------------------------ structure
@@ -235,7 +236,9 @@ class Mixer:
         if mem is None or self.cfg.get("volumes_boot") != self.boot:
             return False
         left, right = self.volume_raw(out)
-        return max(left, right) > 0 and abs(max(left, right) - bf.even(bf.db_to_raw(mem))) <= 2
+        level = max(left, right)
+        expected = bf.even(bf.db_to_raw(mem))
+        return (level > 0 or (expected == 0 and out in self._vol_confirmed)) and abs(level - expected) <= 2
 
     def knob_output(self, out):
         return out in self.prefs.get("knob_outputs", ["PH3"])
@@ -355,7 +358,7 @@ class Mixer:
             if key.endswith(f">{out}") and ctl in mem:
                 del self.cfg["send_mute"][key]
 
-    def set_output_on(self, out, on, gesture=None, emit=True):
+    def set_output_on(self, out, on, gesture=None, emit=True, dimmed=None):
         self._begin(gesture, "Switch output")
         o_l, o_r = OUT_PAIRS[out]
         ctls = [bf.send_ctl(src, o) for src in bf.ALL_SOURCES for o in (o_l, o_r)]
@@ -374,7 +377,7 @@ class Mixer:
         elif on and out in mem:
             stored = mem.pop(out)
             dims = self.cfg["dim"]
-            if dims and self.output_visible(out):     # DIM covers what you start hearing
+            if (bool(dims) if dimmed is None else dimmed) and self.output_visible(out):  # DIM covers what you start hearing
                 dims[out] = dict(stored)
             for c, v in stored.items():
                 self.dev.ramp(c, self._dim_value(v) if out in dims else int(v), SWITCH_FADE, start=0)
@@ -389,7 +392,8 @@ class Mixer:
         Not an undo step and not part of scenes: it's a monitoring state, like mute on a desk."""
         dim = self.cfg["dim"]
         o_l, o_r = OUT_PAIRS[out]
-        ctls = [bf.send_ctl(src, o) for src in bf.ALL_SOURCES for o in (o_l, o_r)]
+        ctls = [bf.send_ctl(src, o) for src in bf.ALL_SOURCES for o in (o_l, o_r)
+                if bf.send_ctl(src, o) not in self.dev.poisoned]
         if on and out not in dim and self.output_on(out):
             dim[out] = {c: self.dev.values[c] for c in ctls if self.dev.values[c] > 0}
             targets = {c: self._dim_value(v) for c, v in dim[out].items()}
@@ -425,10 +429,12 @@ class Mixer:
         """Listen on 'headphones', 'speakers' or 'both'."""
         want_ph = mode in ("headphones", "both")
         want_sp = mode in ("speakers", "both")
+        own_gesture = gesture is None
         gesture = gesture or "listen-" + uuid.uuid4().hex
         self._begin(gesture, "Listen on")
-        self.set_output_on("PH3", want_ph, gesture=gesture, emit=False)
-        self.set_output_on("AN1", want_sp, gesture=gesture, emit=False)
+        was_dimmed = bool(self.cfg["dim"])
+        self.set_output_on("PH3", want_ph, gesture=gesture, emit=False, dimmed=was_dimmed)
+        self.set_output_on("AN1", want_sp, gesture=gesture, emit=False, dimmed=was_dimmed)
         if want_sp:
             db = self.volume_db("AN1")      # None when unknown (never set from Audius)
             if db is None or db <= AUDIBLE_DB:
@@ -436,17 +442,16 @@ class Mixer:
                 self.set_volume("AN1", start, force_fade=True, emit=False)
                 if self.toast:
                     self.toast(f"Speakers start at {start:.0f} dB. Raise them slowly.")
+        if own_gesture:
+            self._commit()
         if emit:
             self._emit()
 
     # ---- listening presets
     def _mic(self, out):
         """(raw level, muted) of Mic 1 into an output pair, looking through mute and 'off' memory."""
-        ctls = [bf.send_ctl(MIC, o) for o in OUT_PAIRS[out]]
-        muted = self.cfg["send_mute"].get(f"{MIC}>{out}")
-        if muted is not None:
-            return max(int(muted.get(c, 0)) for c in ctls), True
-        return max(self._logical(c, out) for c in ctls), False
+        raw, _, muted = self._send_raw(self.strip_of_channel(MIC), out)
+        return raw, muted
 
     def _mic_audible(self, out):
         raw, muted = self._mic(out)
@@ -503,6 +508,7 @@ class Mixer:
             if self.output_on("AN1") and self._mic_audible("AN1"):
                 self.set_listen("speakers", gesture=gesture, emit=False)    # already heard: no dip
             else:
+                self._remember_mic("AN1")
                 self._mic_silence("AN1", gesture)
                 self.set_listen("speakers", gesture=gesture, emit=False)
                 self.set_send(MIC, "AN1", db=levels.get("AN1", MIC_SPEAKERS_DB), gesture=gesture,
@@ -658,7 +664,15 @@ class Mixer:
         if key not in self.prefs and key not in ("knob_outputs",):
             raise KeyError(key)
         if key == "dim_db":
-            value = max(-60.0, min(-3.0, float(value)))
+            v = float(value)
+            if not math.isfinite(v):
+                raise ValueError("dim_db must be finite")
+            value = max(-60.0, min(-3.0, v))
+        elif key == "speaker_start_db":
+            v = float(value)
+            if not math.isfinite(v):
+                raise ValueError("speaker_start_db must be finite")
+            value = max(-60.0, min(0.0, v))
         self.prefs[key] = value
         if key == "dim_db":
             self._redim()
@@ -679,9 +693,10 @@ class Mixer:
     def _restore_mix(self, state, fade=RECALL_FADE):
         before = {c: self._logical_ctl(c) for c in bf.SEND_CTLS}
         dims = self.cfg["dim"]
+        was_dimmed = bool(dims)
         for out in [o for o in dims if o in state["output_off"]]:
             del dims[out]          # coming back switched off: its sends go to 0 below
-        if dims:                   # coming back on while DIM is active: dimmed too
+        if was_dimmed:             # coming back on while DIM is active: dimmed too
             for out in self.cfg["output_off"]:
                 if out not in state["output_off"] and self.output_visible(out):
                     dims[out] = {}
@@ -821,6 +836,11 @@ class Mixer:
     def on_device_change(self, changed):
         for ctl, value in changed.items():
             self._dirty.add(ctl)
+            if ctl in self._vol_index:
+                out = self._vol_index[ctl]
+                self._vol_confirmed.pop(out, None)
+                self._fade_until.pop(out, None)
+                continue
             if ctl not in self._send_index:
                 continue
             _, o = self._send_index[ctl]
@@ -923,6 +943,8 @@ class Mixer:
                 "redo_label": self._redo[-1][0] if self._redo else None}
 
     def _emit(self):
+        if self._gesture is not None and self._gesture[0].startswith("once-"):
+            self._commit()
         if not self._dirty:
             return
         dirty, self._dirty = self._dirty, set()

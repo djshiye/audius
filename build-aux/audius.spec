@@ -6,7 +6,7 @@
 %global __brp_python_bytecompile %{nil}
 
 Name:           audius
-Version:        1.1.1
+Version:        1.1.2
 # CI appends .<commit count> so every build from main is a newer release.
 Release:        1%{?release_suffix}%{?dist}
 Summary:        Gain, monitoring and routing for the RME Babyface Pro FS
@@ -96,6 +96,14 @@ appstreamcli validate --no-net --explain %{buildroot}%{_metainfodir}/%{app_id}.m
 %{_sysconfdir}/pki/rpm-gpg/RPM-GPG-KEY-djshiye-%{name}
 
 %changelog
+* Sat Dec 26 2026 Dino Klisura <115914552+djshiye@users.noreply.github.com> - 1.1.2-1
+- Full audit: Dim stays on when you switch between headphones and speakers, Undo is available
+  right after every action, and double-clicking a routing square no longer connects it first
+- Quitting lets a running fade finish instead of leaving the output partway
+- The one-time notice about a saved headphone volume is really shown
+- The window no longer freezes while the level meters look for the Babyface in PipeWire
+  (when it comes back from another workspace, or for up to 3 s if PipeWire is stuck)
+
 * Wed Nov 25 2026 Dino Klisura <115914552+djshiye@users.noreply.github.com> - 1.1.1-1
 - The headphone volume no longer drops when you scroll it after using the Babyface knob
 - The boot-time sound restore no longer pulls the headphones back to an old level: alsa-state

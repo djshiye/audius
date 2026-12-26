@@ -71,6 +71,23 @@ class FixState(unittest.TestCase):
             self.assertIn("name 'Line-IN3-AN1 Playback Volume'\n\t\tvalue 3", out)  # other card
             self.assertEqual(len(list(Path(d).glob("asound.state.audius-*"))), 1)  # backup made
 
+    def test_preserves_mode_and_custom_card_name(self):
+        import os
+        import stat
+        import sys
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "asound.state"
+            path.write_text(STATE.replace("state.Pro73000526", "state.StudioBabyface"))
+            os.chmod(path, 0o600)
+            argv = sys.argv
+            sys.argv = ["fix", str(path)]
+            try:
+                fix.main()
+            finally:
+                sys.argv = argv
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertIn("name 'PCM-AS1-PH3 Playback Volume'\n\t\tvalue 20000", path.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

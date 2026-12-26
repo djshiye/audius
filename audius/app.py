@@ -5,6 +5,7 @@ import logging
 import mimetypes
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -91,7 +92,7 @@ class Window(Adw.ApplicationWindow):
         if size:
             self.set_default_size(*size)
         else:
-            self.set_default_size(int(w.get("width", 1240)), int(w.get("height", 860)))
+            self.set_default_size(int(w.get("width") or 1240), int(w.get("height") or 860))
             if w.get("maximized"):
                 self.maximize()
         self.set_size_request(560, 560)   # below this the title bar can't fit the page switcher and window controls
@@ -160,8 +161,8 @@ class Window(Adw.ApplicationWindow):
             w["width"], w["height"] = self.get_width(), self.get_height()
 
     def _on_close(self, *_):
-        self.remember_geometry()
-        return False
+        self.app.finish_and_quit()
+        return True
 
 
 class App(Adw.Application):
@@ -175,14 +176,19 @@ class App(Adw.Application):
                           autosave=not args.screenshot)
         self.dev = None
         self.mixer = None
+        self._quit_id = None
         self.win = None
         self.web = None
         self.page = args.page or self.cfg["ui"].get("page", "overview")
+        if self.page not in {p[0] for p in PAGES}:
+            self.page = "overview"
         self.ready = False
+        self._iface_settings = None
         self._levels = {}
         self._levels_dirty = False
         self._meter_inflight = False
         self._meter_source = None
+        self._finding_nodes = False
         self._poll_id = None
         self._rate = None
         self._queue = []
@@ -190,8 +196,8 @@ class App(Adw.Application):
             self.meters = meters.DemoMeters(self._on_levels)
         else:
             self.meters = meters.Meters(self._on_levels)
-            self.meters.discover = lambda: pipewire.find_nodes(self.dev.card_index) if self.dev else None
-            self.meters.on_channels = lambda chs: self.push({"meters": {"channels": chs, "enabled": True}})
+            self.meters.discover = self.find_nodes_async
+            self.meters.on_channels = self._on_meter_channels
 
     # ------------------------------------------------------------------ lifecycle
     def do_startup(self):
@@ -206,7 +212,9 @@ class App(Adw.Application):
             sm.set_color_scheme(Adw.ColorScheme.FORCE_DARK)
         sm.connect("notify::dark", lambda *_: self.push({"platform": self.platform()}))
         sm.connect("notify::accent-color", lambda *_: self.push({"platform": self.platform()}))
-        for name, accels, cb in (("quit", ["<Control>q"], lambda *_: self.quit()),):
+        Gtk.Settings.get_default().connect("notify::gtk-enable-animations",
+                                           lambda *_: self.push({"platform": self.platform()}))
+        for name, accels, cb in (("quit", ["<Control>q"], lambda *_: self.finish_and_quit()),):
             a = Gio.SimpleAction.new(name, None)
             a.connect("activate", cb)
             self.add_action(a)
@@ -218,6 +226,9 @@ class App(Adw.Application):
 
     def do_activate(self):
         if self.win:
+            if self._quit_id:       # opened again while the last fade was finishing: stay
+                GLib.source_remove(self._quit_id)
+                self._quit_id = None
             self.win.present()
             return
         self.connect_device()
@@ -232,11 +243,33 @@ class App(Adw.Application):
         if self.args.screenshot:
             GLib.timeout_add(15000, lambda: (log.error("screenshot timed out"), self.quit()))
 
+    def finish_and_quit(self):
+        """Close the window now, and quit once running fades are done. The app keeps running until
+        then, so opening Audius again in the meantime brings the window back."""
+        if self._quit_id:
+            return
+        if self.win and self.win.get_visible():
+            self.win.remember_geometry()
+            self.win.set_visible(False)
+        deadline = time.monotonic() + babyface.Writer.FINISH_TIMEOUT
+
+        def check():
+            if self.dev and self.dev.writing() and time.monotonic() < deadline:
+                return True
+            self._quit_id = None
+            self.quit()
+            return False
+
+        if check():
+            self._quit_id = GLib.timeout_add(30, check)
+
     def do_shutdown(self):
         self.meters.stop()
-        self.cfg["ui"]["page"] = self.page
-        if self.win and not self.args.screenshot:
-            self.win.remember_geometry()      # also on Ctrl+Q, which skips close-request
+        if not self.args.page:
+            self.cfg["ui"]["page"] = self.page
+        if self.win and self.win.get_visible() and not self.args.screenshot:
+            self.win.remember_geometry()      # quit from outside, such as logging out
+            self.win.set_visible(False)       # closing the device below may wait for a fade
         if not self.args.screenshot:
             self.cfg.flush()
             self.cfg.save()
@@ -262,8 +295,7 @@ class App(Adw.Application):
         self.mixer = Mixer(self.dev, self.cfg)
         self.mixer.listener = self.push
         self.mixer.toast = lambda text: self.push({"toast": {"text": text}})
-        if not self.args.demo:
-            self._boot_state_notice()
+        self._boot_state_notice()
         self.dev.on_gone = self._on_gone
         self.dev.watch()
         self._rate = self.dev.stream_rate()
@@ -274,7 +306,10 @@ class App(Adw.Application):
 
     def _boot_state_notice(self):
         """Once: the saved sound state would pull an output to an old level at the next boot
-        (an Audius before 1.1.1 set a volume; see audius/bootstate.py)."""
+        (an Audius before 1.1.1 set a volume; see audius/bootstate.py). Waits for the page: on a
+        normal start the device connects first, and _after_ready calls this again."""
+        if self.args.demo or not self.ready or not self.mixer:
+            return
         if self.cfg["notices"].get("boot_volumes"):
             return
         text = bootstate.notice()
@@ -286,6 +321,8 @@ class App(Adw.Application):
     def _on_gone(self):
         log.info("Babyface disconnected")
         self.meters.stop()
+        self._levels.clear()
+        self._levels_dirty = False
         try:
             self.dev.close()
         except Exception:  # noqa: BLE001
@@ -337,17 +374,53 @@ class App(Adw.Application):
                 return False
         return True
 
+    def _on_meter_channels(self, chs):
+        self.push({"meters": {"channels": chs, "enabled": True}})
+        if self.meters.running and self._meter_source is None:
+            self._meter_source = GLib.timeout_add(33, self._flush_levels)
+
+    def find_nodes_async(self, callback):
+        """Look up the Babyface's PipeWire nodes off the UI thread, then call
+        callback(nodes) on it. pw-dump takes tens of milliseconds on a busy desktop
+        (up to its 3 s timeout if PipeWire is stuck): long enough to freeze the window
+        every time it comes back from another workspace."""
+        if not self.dev:
+            callback(None)
+            return
+        card = self.dev.card_index
+
+        def work():
+            nodes = pipewire.find_nodes(card)
+            GLib.idle_add(lambda: callback(nodes) and False)
+
+        threading.Thread(target=work, name="audius-pw-dump", daemon=True).start()
+
     def update_meters(self):
         want = self.meters_wanted()
         if want and not self.meters.running:
-            nodes = {} if self.args.demo else pipewire.find_nodes(self.dev.card_index)
-            self.meters.start(nodes)
-            self.push({"meters": {"channels": self.meters.channels, "enabled": True}})
-            if self._meter_source is None:
-                self._meter_source = GLib.timeout_add(33, self._flush_levels)
-        elif not want and self.meters.running:
+            if self.args.demo:
+                self._start_meters({})
+            elif not self._finding_nodes:
+                self._finding_nodes = True
+                self.find_nodes_async(self._on_nodes_found)
+        elif not want:      # also when nothing runs yet: a pending retry must not open the mic later
+            was_running = self.meters.running
             self.meters.stop()
-            self.push({"meters": {"channels": [], "enabled": False}})
+            self._levels.clear()
+            self._levels_dirty = False
+            if was_running or not self.cfg["prefs"].get("meters", True):
+                self.push({"meters": {"channels": [], "enabled": False}})
+
+    def _on_nodes_found(self, nodes):
+        self._finding_nodes = False
+        # The window may have been hidden, or the Babyface unplugged, while pw-dump ran:
+        # never open the capture stream (and light the microphone indicator) then.
+        if self.meters_wanted() and not self.meters.running:
+            self._start_meters(nodes or {})
+
+    def _start_meters(self, nodes):
+        self.meters.start(nodes)
+        self._on_meter_channels(self.meters.channels)
 
     def _on_levels(self, levels):
         self._levels.update(levels)
@@ -395,10 +468,13 @@ class App(Adw.Application):
             web.connect("context-menu", lambda *_: True)
         web.connect("decide-policy", self._decide_policy)
         try:
-            iface = Gio.Settings.new("org.gnome.desktop.interface")
-            web.set_zoom_level(max(0.75, min(2.0, iface.get_double("text-scaling-factor"))))
-            iface.connect("changed::text-scaling-factor",
-                          lambda st, k: web.set_zoom_level(max(0.75, min(2.0, st.get_double(k)))))
+            source = Gio.SettingsSchemaSource.get_default()
+            if source and source.lookup("org.gnome.desktop.interface", True):
+                iface = Gio.Settings.new("org.gnome.desktop.interface")
+                self._iface_settings = iface
+                web.set_zoom_level(max(0.75, min(2.0, iface.get_double("text-scaling-factor"))))
+                iface.connect("changed::text-scaling-factor",
+                              lambda st, k: web.set_zoom_level(max(0.75, min(2.0, st.get_double(k)))))
         except GLib.Error:
             pass
         web.load_uri("audius://app/index.html")
@@ -429,10 +505,10 @@ class App(Adw.Application):
         return False
 
     def push(self, patch):
-        if not self.web:
-            return
         if not self.ready:
             self._queue.append(patch)
+            return
+        if not self.web:
             return
         self.web.evaluate_javascript(f"window.audius&&audius.receive({json.dumps(patch)})", -1,
                                      None, None, None, None, None)
@@ -474,7 +550,9 @@ class App(Adw.Application):
         if page not in {p[0] for p in PAGES}:
             return
         self.page = page
-        self.cfg["ui"]["page"] = page
+        if not self.args.page:
+            self.cfg["ui"]["page"] = page
+            self.cfg.changed()
         if from_native:
             self.push({"page": page})
         elif self.win:
@@ -587,6 +665,7 @@ class App(Adw.Application):
         for patch in self._queue:
             self.push(patch)
         self._queue.clear()
+        self._boot_state_notice()
         self.update_meters()
         return False
 

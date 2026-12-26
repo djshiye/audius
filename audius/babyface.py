@@ -46,8 +46,10 @@ def raw_to_db(raw):
 
 
 def db_to_raw(db):
-    if db is None or db == -math.inf or db < -120:
+    if db is None or db == -math.inf or (isinstance(db, float) and math.isnan(db)) or db < -120:
         return 0
+    if db == math.inf:
+        return MAX_RAW
     return max(0, min(MAX_RAW, int(round(UNITY * 10 ** (db / 20)))))
 
 
@@ -133,7 +135,7 @@ class Ramp:
         return t >= self.t0 + self.duration
 
     def value_at(self, t):
-        if self.duration <= 0 or self.done(t):
+        if self.start == self.end or self.duration <= 0 or self.done(t):
             return self.end
         x = max(0.0, (t - self.t0) / self.duration)
         if self.linear:
@@ -148,6 +150,7 @@ class Writer(threading.Thread):
     """Applies writes off the UI thread. Writes to one control coalesce (only the
     newest value is sent) and ramps step every few milliseconds."""
     STEP = 0.006
+    FINISH_TIMEOUT = 3.0    # s to let running fades end when closing (the longest, MIC_FADE, takes 2)
 
     def __init__(self, open_ctl, controls, initial, on_gone):
         super().__init__(daemon=True, name="audius-writer")
@@ -193,15 +196,23 @@ class Writer(threading.Thread):
 
     def busy(self, name):
         with self._cv:
-            return name in self._pending or name in self._ramps or name in self._busy
+            return (name in self._pending or name in self._ramps or name in self._busy
+                    or any(n == name for n, _ in self._sequence))
 
     def idle(self):
         with self._cv:
             return not (self._pending or self._ramps or self._sequence or self._busy)
 
-    def stop(self):
+    def stop(self, finish=True):
+        """End the thread once queued writes and running fades are done, at their own pace: a fade
+        cut short leaves the output partway, and jumping to its end could be loud. finish=False
+        drops them (the card is gone)."""
         with self._cv:
             self._stopped = True
+            if not finish:
+                self._pending.clear()
+                self._ramps.clear()
+                self._sequence.clear()
             self._cv.notify()
 
     def run(self):
@@ -215,8 +226,8 @@ class Writer(threading.Thread):
                 with self._cv:
                     while not (self._pending or self._ramps or self._sequence or self._stopped):
                         self._cv.wait()
-                    if self._stopped:
-                        return
+                    if not (self._pending or self._ramps or self._sequence):
+                        return      # stopped, and nothing left to finish
                     now = time.monotonic()
                     batch = list(self._sequence)
                     self._sequence.clear()
@@ -235,7 +246,8 @@ class Writer(threading.Thread):
                         value = even(value)
                     try:
                         ctl.write(self._controls[name], value)
-                        self._last[name] = value
+                        with self._cv:
+                            self._last[name] = value    # at once: a new fade starts from it
                     except alsa.DeviceGone as e:
                         self._on_gone(e)
                         return
@@ -243,8 +255,8 @@ class Writer(threading.Thread):
                         log.warning("write %s=%s failed: %s", name, value, e)
                 with self._cv:
                     self._busy = frozenset()
-                if ramping:
-                    time.sleep(self.STEP)
+                    if ramping and not (self._pending or self._sequence):
+                        self._cv.wait(self.STEP)
         finally:
             ctl.close()
 
@@ -281,6 +293,10 @@ class Device:
     def busy(self, name):
         return False
 
+    def writing(self):
+        """Whether writes or fades are still on their way to the device."""
+        return False
+
     def watch(self):
         pass
 
@@ -302,18 +318,21 @@ class Babyface(Device):
         self.card_index, self.card_id = found
         self.serial = self.card_id.removeprefix("Pro")
         self._ctl = alsa.Ctl(self.card_index)
-        self.controls = self._ctl.controls()
-        missing = [n for n in EXPECTED_CTLS if n not in self.controls]
-        if missing:
+        try:
+            self.controls = self._ctl.controls()
+            missing = [n for n in EXPECTED_CTLS if n not in self.controls]
+            if missing:
+                raise alsa.AlsaError(2, f"unexpected control set (missing {missing[:3]}…); is this kernel's "
+                                        "Babyface Pro mixer quirk present?")
+            self.values = {}
+            for n, c in self.controls.items():
+                v, bad = normalize(n, self._ctl.read(c))
+                self.values[n] = v
+                if bad:
+                    self.poisoned.add(n)
+        except Exception:
             self._ctl.close()
-            raise alsa.AlsaError(2, f"unexpected control set (missing {missing[:3]}…); is this kernel's "
-                                    "Babyface Pro mixer quirk present?")
-        self.values = {}
-        for n, c in self.controls.items():
-            v, bad = normalize(n, self._ctl.read(c))
-            self.values[n] = v
-            if bad:
-                self.poisoned.add(n)
+            raise
         if self.poisoned:
             log.warning("%d crosspoint(s) locked by the driver bug, left alone (docs/KERNEL-BUG.md): %s",
                         len(self.poisoned), ", ".join(sorted(self.poisoned)))
@@ -369,6 +388,9 @@ class Babyface(Device):
     def busy(self, name):
         return self._writer.busy(name)
 
+    def writing(self):
+        return self._writer.is_alive() and not self._writer.idle()
+
     def watch(self):
         from gi.repository import GLib
         fd = self._ctl.subscribe()
@@ -377,6 +399,7 @@ class Babyface(Device):
             self._on_events)
 
     def _on_events(self, fd, condition):
+        from gi.repository import GLib
         try:
             numids = self._ctl.pending_events()
             changed = {}
@@ -402,6 +425,10 @@ class Babyface(Device):
             return True
         if changed and self.on_change:
             self.on_change(changed)
+        if condition & (GLib.IOCondition.HUP | GLib.IOCondition.ERR):
+            self._watch_id = None
+            self._mark_gone()
+            return False
         return True
 
     def _writer_gone(self, err):
@@ -434,8 +461,8 @@ class Babyface(Device):
             from gi.repository import GLib
             GLib.source_remove(self._watch_id)
             self._watch_id = None
-        self._writer.stop()
-        self._writer.join(timeout=1.0)
+        self._writer.stop(finish=not self._gone)
+        self._writer.join(timeout=Writer.FINISH_TIMEOUT)
         self._ctl.close()
 
 
@@ -454,9 +481,13 @@ class DemoDevice(Device):
         self.resent = []
 
     def set(self, name, value):
+        if name in self.poisoned:
+            return
         self.values[name] = even(value) if name in EVEN_ONLY else int(value)
 
     def ramp(self, name, value, duration, start=None):
+        if name in self.poisoned:
+            return
         value = even(value) if name in EVEN_ONLY else int(value)
         self.ramps.append((name, start, value, duration))
         self.values[name] = value

@@ -17,7 +17,7 @@ export function sendCtl(src, out) {
   return `${ch === "AN1" || ch === "AN2" ? "Mic" : "Line"}-${ch}-${out} Playback Volume`;
 }
 
-let root, gridBox, cells = new Map(), optSwitch, pbSwitch;
+let root, gridBox, cells = new Map(), optSwitch, pbSwitch, gridSig = "";
 
 export function mount(el) {
   root = h("div", { class: "page-inner routing" });
@@ -36,7 +36,7 @@ export function mount(el) {
   subscribe(["strips", "prefs", "outputs"], () => {
     optSwitch.setChecked(!!state.prefs.show_optical);
     pbSwitch.setChecked(!!state.prefs.show_all_playback);
-    build();
+    if (structSig() !== gridSig) build();
   });
   subscribe(["locked"], () => cells.forEach(paint));
   subscribe(["raw"], (changed, patch) => {
@@ -66,9 +66,16 @@ function visibleSources() {
   }
   OUT_ORDER.forEach((ch, i) => {
     if (!pb && i > 1) return;
-    rows.push({ src: `pb:${ch}`, name: `Computer ${i + 1}`, group: "Computer" });
+    const custom = state.strips.find((s) => s.kind === "pb" && !s.stereo && s.channels[0] === ch);
+    rows.push({ src: `pb:${ch}`, name: custom ? custom.name : `Computer ${i + 1}`, group: "Computer" });
   });
   return rows;
+}
+
+function structSig() {
+  const cols = visibleOutputs().map((c) => `${c.ch}:${c.pair.name}:${c.pair.on ? 1 : 0}`).join(",");
+  const rows = visibleSources().map((r) => `${r.src}:${r.name}`).join(",");
+  return `${cols}|${rows}`;
 }
 
 function build() {
@@ -76,7 +83,12 @@ function build() {
   clear(gridBox);
   const cols = visibleOutputs();
   const rows = visibleSources();
-  const table = h("div", { class: "matrix", role: "grid", "aria-label": "Routing matrix", vars: { "--cols": cols.length } });
+  gridSig = structSig();
+  if (!cols.length || !rows.length) return;
+  const table = h("div", {
+    class: "matrix", role: "grid", "aria-label": "Routing matrix",
+    vars: { "--cols": cols.length, "--pairs": Math.ceil(cols.length / 2) },
+  });
   // header rows: output pairs, then L/R
   table.append(h("div", { class: "mx-corner" }));
   let i = 0;
@@ -88,8 +100,9 @@ function build() {
     i += span;
   }
   table.append(h("div", { class: "mx-corner sub" }));
-  cols.forEach((c, ci) => table.append(h("div", { class: "mx-side", "data-col": ci }, c.side)));
+  cols.forEach((c, ci) => table.append(h("div", { class: "mx-side" + (c.side === "R" ? " r" : ""), "data-col": ci }, c.side)));
   let lastGroup = null;
+  let firstFocusable = null;
   rows.forEach((r, ri) => {
     if (r.group !== lastGroup) {
       lastGroup = r.group;
@@ -99,16 +112,18 @@ function build() {
     cols.forEach((c, ci) => {
       const ctl = sendCtl(r.src, c.ch);
       const cell = h("button", {
-        class: "mx-cell" + (c.pair.on ? "" : " col-off") + (c.side === "R" ? " r" : ""), role: "gridcell", tabindex: ri === 0 && ci === 0 ? "0" : "-1",
+        class: "mx-cell" + (c.pair.on ? "" : " col-off") + (c.side === "R" ? " r" : ""), role: "gridcell", tabindex: "-1",
         "data-row": ri, "data-col": ci,
       });
       const entry = { el: cell, ctl, row: ri, col: ci, name: `${r.name} to ${c.pair.name} ${c.side === "L" ? "left" : "right"}` };
       cells.set(ctl, entry);
-      wire(entry, table);
+      wire(entry, table, rows.length, cols.length);
       paint(entry);
+      if (!cell.disabled && !firstFocusable) firstFocusable = cell;
       table.append(cell);
     });
   });
+  if (firstFocusable) firstFocusable.tabIndex = 0;
   gridBox.append(table);
 }
 
@@ -125,12 +140,17 @@ function short(db) {
 
 function paint(entry) {
   if ((state.locked || []).includes(entry.ctl)) {
+    entry.el.classList.remove("on");
     entry.el.classList.add("locked");
     entry.el.disabled = true;
     entry.el.textContent = "";
-    entry.el.title = `${entry.name}: locked. Something set an odd level here, which the Linux driver mishandles, so Audius leaves it alone.`;
+    const msg = `${entry.name}: locked. Something set an odd level here, which the Linux driver mishandles, so Audius leaves it alone.`;
+    entry.el.title = msg;
+    entry.el.setAttribute("aria-label", msg);
     return;
   }
+  entry.el.classList.remove("locked");
+  entry.el.disabled = false;
   const db = dbOf(entry);
   const on = db !== null;
   entry.el.classList.toggle("on", on);
@@ -145,17 +165,34 @@ function set(entry, db, g) {
   send("crosspoint", { ctl: entry.ctl, db, gesture: g });
 }
 
-function wire(entry, table) {
+function wire(entry, table, rowCount, colCount) {
   const el = entry.el;
-  el.addEventListener("click", () => {
+  let clickTimer = 0, last = null;       // last: a mouse toggle that may still be half a double-click
+  const settle = () => {
+    if (!last) return;
+    clearTimeout(last.timer);
+    last = null;
+    send("end_gesture");
+  };
+  const toggle = (mouse) => {
+    settle();
     const db = dbOf(entry);
     const g = newGesture();
     if (db === null) set(entry, remembered[entry.ctl] ?? 0, g);
     else { remembered[entry.ctl] = db; set(entry, null, g); }
-    send("end_gesture");
-  });
-  el.addEventListener("dblclick", (e) => {
-    e.preventDefault();
+    if (mouse) last = { db, g, timer: setTimeout(settle, 600) };
+    else send("end_gesture");
+  };
+  // A slow double-click: put the first click's change back, in the same step so Undo stays clean.
+  const takeBack = () => {
+    if (!last) return;
+    set(entry, last.db, last.g);
+    settle();
+  };
+  const openEdit = () => {
+    clearTimeout(clickTimer);
+    clickTimer = 0;
+    takeBack();
     inlineEdit(el, {
       value: dbOf(entry) === null ? "0" : dbOf(entry).toFixed(1), width: 76,
       onCommit: (t) => {
@@ -165,6 +202,17 @@ function wire(entry, table) {
         send("end_gesture");
       },
     });
+  };
+  el.addEventListener("click", (e) => {
+    if (e.detail === 0) { toggle(false); return; }      // keyboard activation: instant
+    if (e.detail > 1) { clearTimeout(clickTimer); clickTimer = 0; takeBack(); return; }
+    clearTimeout(clickTimer);
+    // Wait briefly so double-click to type doesn't connect a silent cell at 0 dB first.
+    clickTimer = setTimeout(() => { clickTimer = 0; toggle(true); }, 180);
+  });
+  el.addEventListener("dblclick", (e) => {
+    e.preventDefault();
+    openEdit();
   });
   let g = null, timer = 0;
   el.addEventListener("wheel", (e) => {
@@ -173,7 +221,7 @@ function wire(entry, table) {
     const cur = dbOf(entry);
     if (cur === null && d < 0) return;
     let v = cur === null ? -40 : cur + (e.shiftKey ? d * 0.25 : d);
-    v = v < -70 ? null : Math.min(MAX_DB, Math.round(v * 10) / 10);
+    v = d < 0 && v < -70 ? null : Math.min(MAX_DB, Math.round(v * 10) / 10);
     if (!g) g = newGesture();
     clearTimeout(timer);
     timer = setTimeout(() => { g = null; send("end_gesture"); }, 600);
@@ -183,13 +231,21 @@ function wire(entry, table) {
     const move = { ArrowRight: [0, 1], ArrowLeft: [0, -1], ArrowDown: [1, 0], ArrowUp: [-1, 0] }[e.key];
     if (move) {
       e.preventDefault();
-      const next = table.querySelector(`.mx-cell[data-row="${entry.row + move[0]}"][data-col="${entry.col + move[1]}"]`);
-      if (next) { el.tabIndex = -1; next.tabIndex = 0; next.focus(); }
+      let r = entry.row + move[0], c = entry.col + move[1];
+      while (r >= 0 && r < rowCount && c >= 0 && c < colCount) {
+        const next = table.querySelector(`.mx-cell[data-row="${r}"][data-col="${c}"]`);
+        if (next && !next.disabled) { el.tabIndex = -1; next.tabIndex = 0; next.focus(); break; }
+        r += move[0]; c += move[1];
+      }
+    } else if (e.key === "F2") {
+      e.preventDefault();
+      openEdit();
     } else if (e.key === "+" || e.key === "=" || e.key === "-") {
       e.preventDefault();
       const cur = dbOf(entry);
-      const v = cur === null ? (e.key === "-" ? null : -40) : cur + (e.key === "-" ? -1 : 1);
-      set(entry, v === null || v < -70 ? null : Math.min(MAX_DB, v), newGesture());
+      const down = e.key === "-";
+      const v = cur === null ? (down ? null : -40) : cur + (down ? -1 : 1);
+      set(entry, v === null || (down && v < -70) ? null : Math.min(MAX_DB, v), newGesture());
       send("end_gesture");
     }
   });

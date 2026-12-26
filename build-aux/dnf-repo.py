@@ -174,8 +174,12 @@ def main():
         shutil.copy2(a.icon, os.path.join(site, "icon.svg"))
     open(os.path.join(site, ".nojekyll"), "w").close()
     fpr = fingerprint(a.key)
+    pool_rpms = sorted(
+        (f for f in os.listdir(pool) if f.endswith(".rpm")),
+        key=lambda f: _Cmp(header(os.path.join(pool, f))[2]),
+    )
     with open(os.path.join(site, "index.html"), "w") as f:
-        f.write(landing_page(a, fpr, sorted(os.listdir(pool))))
+        f.write(landing_page(a, fpr, pool_rpms))
     log(f"site ready in {site} (key {fpr})")
 
 

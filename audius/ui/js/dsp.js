@@ -80,7 +80,9 @@ export function fmtPan(p) {
 export function parseDb(text) {
   const t = String(text).trim().replace(/−/g, "-").replace(/\s*db\s*$/i, "").trim();
   if (/^(-?inf|-?∞|off|mute)$/i.test(t)) return null;
-  const v = parseFloat(t);
+  const norm = t.replace(",", ".");
+  if (!/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(norm)) return undefined;
+  const v = Number(norm);
   return Number.isFinite(v) ? v : undefined;
 }
 

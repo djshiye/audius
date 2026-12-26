@@ -46,20 +46,27 @@ function getLayer() {
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && open) {
         e.preventDefault();
-        closePopover();
+        closePopover(true);
       }
     });
   }
   return layer;
 }
 
-export function closePopover() {
+export function isPopoverOpen(anchor) {
+  return !!(open && (!anchor || open.anchor === anchor));
+}
+
+export function closePopover(restoreFocus = false) {
   if (!open) return;
   const { el, onClose, anchor } = open;
   open = null;
   el.classList.add("closing");
-  setTimeout(() => el.remove(), 120);
-  if (anchor) anchor.setAttribute("aria-expanded", "false");
+  setTimeout(() => el.remove(), reduceMotion() ? 0 : 120);
+  if (anchor) {
+    anchor.setAttribute("aria-expanded", "false");
+    if (restoreFocus) anchor.focus?.({ preventScroll: true });
+  }
   if (onClose) onClose();
 }
 
@@ -108,9 +115,12 @@ export function menu(anchor, items, opts = {}) {
   }
   box.addEventListener("keydown", (e) => {
     const list = [...box.querySelectorAll(".menu-item:not([disabled])")];
+    if (!list.length) return;
     const i = list.indexOf(document.activeElement);
-    if (e.key === "ArrowDown") { e.preventDefault(); list[(i + 1) % list.length]?.focus(); }
-    if (e.key === "ArrowUp") { e.preventDefault(); list[(i - 1 + list.length) % list.length]?.focus(); }
+    if (e.key === "ArrowDown") { e.preventDefault(); list[(i + 1) % list.length].focus(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); list[i < 0 ? list.length - 1 : (i - 1 + list.length) % list.length].focus(); }
+    else if (e.key === "Home") { e.preventDefault(); list[0].focus(); }
+    else if (e.key === "End") { e.preventDefault(); list[list.length - 1].focus(); }
   });
   return popover(anchor, box, { role: "menu", ...opts });
 }
@@ -125,7 +135,7 @@ export function confirmPop(anchor, { title, body, ok = "OK", okClass = "accent",
       h("div", { class: "pop-title" }, title),
       h("div", { class: "pop-body" }, body),
       h("div", { class: "pop-actions" },
-        h("button", { class: "btn", onclick: () => { finish(false); closePopover(); } }, cancel), okBtn));
+        h("button", { class: "btn", onclick: () => { finish(false); closePopover(true); } }, cancel), okBtn));
     popover(anchor, box, { width: 300, onClose: () => finish(false), role: "alertdialog", label: title, focus: false });
   });
 }
@@ -141,12 +151,17 @@ export function toast(text, action) {
   const t = h("div", { class: "toast" }, h("span", {}, text),
     action ? h("button", { class: "btn small accent", onclick: () => { action.run(); dismiss(); } }, action.label) : null);
   toastBox.append(t);
-  let timer = setTimeout(dismiss, action ? 6000 : 3800);
+  let dismissed = false;
+  // Long enough to read: about 18 characters a second for the longer notices.
+  let timer = setTimeout(dismiss, Math.max(action ? 6000 : 3800, text.length * 55));
   t.addEventListener("pointerenter", () => clearTimeout(timer));
-  t.addEventListener("pointerleave", () => { timer = setTimeout(dismiss, 2000); });
+  t.addEventListener("pointerleave", () => { if (!dismissed) timer = setTimeout(dismiss, 2000); });
   function dismiss() {
+    if (dismissed) return;
+    dismissed = true;
+    clearTimeout(timer);
     t.classList.add("leaving");
-    setTimeout(() => t.remove(), 200);
+    setTimeout(() => t.remove(), reduceMotion() ? 0 : 200);
   }
 }
 
@@ -158,7 +173,8 @@ export function inlineEdit(anchor, { value, onCommit, width = 84, align = "cente
   input.style.width = width + "px";
   const left = align === "start" ? r.left : r.left + r.width / 2 - width / 2;
   input.style.left = Math.max(6, Math.min(window.innerWidth - width - 6, left)) + "px";
-  input.style.top = r.top + r.height / 2 - 13 + "px";
+  const top = r.top + r.height / 2 - 13;
+  input.style.top = Math.max(6, Math.min(window.innerHeight - 32, top)) + "px";
   document.body.append(input);
   input.focus();
   input.select();
@@ -172,8 +188,8 @@ export function inlineEdit(anchor, { value, onCommit, width = 84, align = "cente
   };
   input.addEventListener("keydown", (e) => {
     e.stopPropagation();
-    if (e.key === "Enter") finish(true);
-    if (e.key === "Escape") finish(false);
+    if (e.key === "Enter") { e.preventDefault(); finish(true); }
+    if (e.key === "Escape") { e.preventDefault(); finish(false); }
   });
   input.addEventListener("blur", () => finish(true));
 }
@@ -182,7 +198,7 @@ export function renameable(el, { get, set }) {
   el.addEventListener("dblclick", () => {
     inlineEdit(el, { value: get(), width: Math.max(140, el.offsetWidth + 30), align: "start", onCommit: (v) => set(v) });
   });
-  el.title = "Double-click to rename";
+  el.title = el.title ? `${el.title} · Double-click to rename` : "Double-click to rename";
 }
 
 export const reduceMotion = () => document.documentElement.dataset.reduceMotion === "true" ||
